@@ -15,15 +15,15 @@ Website: [ohsnap.codepawl.com](https://ohsnap.codepawl.com)
 Run this line in PowerShell. You do not need admin rights.
 
 ```powershell
-irm https://raw.githubusercontent.com/codepawl/oh-snap/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/anxuanng/oh-snap/main/install.ps1 | iex
 ```
 
 The installer puts oh-snap in `%LOCALAPPDATA%\Programs\oh-snap`, adds it to your PATH and the Start menu, and starts it at sign-in. Run the same line again to update by hand. oh-snap also updates itself, see [Updates](#commands). To give the shortcuts back to Snipping Tool, run `oh-snap uninstall`.
 
-You can also download `oh-snap.exe` from [GitHub Releases](https://github.com/codepawl/oh-snap/releases) and run `oh-snap install`, or build it with Cargo:
+You can also download `oh-snap.exe` from [GitHub Releases](https://github.com/anxuanng/oh-snap/releases) and run `oh-snap install`, or build it with Cargo:
 
 ```text
-cargo install --git https://github.com/codepawl/oh-snap
+cargo install --git https://github.com/anxuanng/oh-snap
 oh-snap install
 ```
 
@@ -34,12 +34,12 @@ oh-snap runs on Windows 10 and 11.
 The macOS and Linux versions are new and less tested than the Windows one. Run this line in a terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/codepawl/oh-snap/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/anxuanng/oh-snap/main/install.sh | sh
 ```
 
 The script downloads the release for your system, checks it against `SHA256SUMS.txt` and runs `oh-snap install`. To undo the install, run `oh-snap uninstall`.
 
-On macOS you can also download `oh-snap-macos.dmg` from [GitHub Releases](https://github.com/codepawl/oh-snap/releases), drag oh-snap to Applications and open it there. The first time, a card asks to set it up: `set up` does what `oh-snap install` does, and `not now` stops the question.
+On macOS you can also download `oh-snap-macos.dmg` from [GitHub Releases](https://github.com/anxuanng/oh-snap/releases), drag oh-snap to Applications and open it there. The first time, a card asks to set it up: `set up` does what `oh-snap install` does, and `not now` stops the question.
 
 - **macOS** 14 or later, Apple silicon or Intel. `install` copies oh-snap to `~/Applications` and starts it at sign-in. It turns off the macOS screenshot shortcuts, so Cmd+Shift+3, 4 and 5 open oh-snap. The first snip asks for the Screen Recording permission. Recording needs macOS 15.
 - **Linux** on X11 or Wayland, x86_64 or arm64. `install` copies oh-snap to `~/.local/bin` and starts it at sign-in. On X11 it takes Print, Shift+Print and Ctrl+Print. On Wayland the desktop's portal must allow the shortcuts. On GNOME, `install` binds Print to oh-snap for you. Text reading needs `tesseract`, and recording, GIFs and trim need `ffmpeg`. On Wayland, recording needs `wf-recorder`.

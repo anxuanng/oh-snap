@@ -1,10 +1,10 @@
 #!/bin/sh
 # Installs oh-snap: downloads the latest release for this OS and CPU, checks it against
 # SHA256SUMS.txt, then lets `oh-snap install` set up start at sign-in and the shortcuts.
-#   curl -fsSL https://raw.githubusercontent.com/codepawl/oh-snap/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/anxuanng/oh-snap/main/install.sh | sh
 set -eu
 
-release_url="https://github.com/codepawl/oh-snap/releases/latest/download"
+release_url="https://github.com/anxuanng/oh-snap/releases/latest/download"
 
 fail() {
     echo "oh-snap install: $*" >&2

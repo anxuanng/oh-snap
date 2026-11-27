@@ -4,7 +4,7 @@
 
 use sha2::{Digest, Sha256};
 
-const RELEASES: &str = "https://github.com/codepawl/oh-snap/releases/latest";
+const RELEASES: &str = "https://github.com/anxuanng/oh-snap/releases/latest";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, PartialEq, Eq)]
@@ -114,8 +114,8 @@ mod tests {
 
     #[test]
     fn reads_the_tag_from_the_redirect() {
-        assert_eq!(tag_from_release_url("https://github.com/codepawl/oh-snap/releases/tag/v0.12.0").as_deref(), Some("v0.12.0"));
-        assert_eq!(tag_from_release_url("https://github.com/codepawl/oh-snap/releases"), None);
+        assert_eq!(tag_from_release_url("https://github.com/anxuanng/oh-snap/releases/tag/v0.12.0").as_deref(), Some("v0.12.0"));
+        assert_eq!(tag_from_release_url("https://github.com/anxuanng/oh-snap/releases"), None);
     }
 
     #[test]

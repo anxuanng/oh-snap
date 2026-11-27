@@ -2,7 +2,7 @@
 //! the version and what the log says about crashes and failures. Nothing leaves the machine
 //! until they press submit in the browser, where they can read and edit every line first.
 
-const NEW_ISSUE: &str = "https://github.com/codepawl/oh-snap/issues/new";
+const NEW_ISSUE: &str = "https://github.com/anxuanng/oh-snap/issues/new";
 /// Enough to see a pattern, short enough for a link.
 const MAX_LINES: usize = 8;
 const MAX_LINE_CHARACTERS: usize = 300;
@@ -127,7 +127,7 @@ mod tests {
     #[test]
     fn the_link_is_one_safe_line() {
         let link = issue_link(&["9 crash in 0.13.0: panic: a & b = c #1".to_string()]);
-        assert!(link.starts_with("https://github.com/codepawl/oh-snap/issues/new?template=bug_report.yml&title=Crash%20in%20"));
+        assert!(link.starts_with("https://github.com/anxuanng/oh-snap/issues/new?template=bug_report.yml&title=Crash%20in%20"));
         let query = link.split_once('?').unwrap().1;
         assert!(query.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._~%&=".contains(&byte)));
         // One `&` between fields and one `=` in each: nothing in a value splits the query.

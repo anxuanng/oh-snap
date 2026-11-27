@@ -19,7 +19,7 @@ use windows::Win32::Networking::WinHttp::{
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::core::{HSTRING, PCWSTR};
 
-const RELEASES: &str = "https://github.com/codepawl/oh-snap/releases";
+const RELEASES: &str = "https://github.com/anxuanng/oh-snap/releases";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TRY_SECONDS: u64 = 10;
 
@@ -382,9 +382,9 @@ mod tests {
 
     #[test]
     fn reads_tag_from_redirect() {
-        let url = "https://github.com/codepawl/oh-snap/releases/tag/v0.5.0";
+        let url = "https://github.com/anxuanng/oh-snap/releases/tag/v0.5.0";
         assert_eq!(tag_from_release_url(url).as_deref(), Some("v0.5.0"));
-        assert_eq!(tag_from_release_url("https://github.com/codepawl/oh-snap/releases"), None);
+        assert_eq!(tag_from_release_url("https://github.com/anxuanng/oh-snap/releases"), None);
     }
 
     #[test]

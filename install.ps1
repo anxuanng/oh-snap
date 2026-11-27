@@ -1,11 +1,11 @@
 # Installs the latest oh-snap release for the current user. No admin rights needed.
-#   irm https://raw.githubusercontent.com/codepawl/oh-snap/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/anxuanng/oh-snap/main/install.ps1 | iex
 # Running it again updates oh-snap in place. After that oh-snap updates itself.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 # The releases/latest/download links need no GitHub API call, so they have no hourly limit.
-$latest = 'https://github.com/codepawl/oh-snap/releases/latest/download'
+$latest = 'https://github.com/anxuanng/oh-snap/releases/latest/download'
 $download = Join-Path ([IO.Path]::GetTempPath()) 'oh-snap-setup.exe'
 Write-Host 'Downloading the latest oh-snap...'
 Invoke-WebRequest "$latest/oh-snap.exe" -OutFile $download -UseBasicParsing

@@ -968,7 +968,7 @@ mod tests {
 
     #[test]
     fn only_web_links_count_as_links() {
-        assert!(is_web_link("https://github.com/codepawl/oh-snap"));
+        assert!(is_web_link("https://github.com/anxuanng/oh-snap"));
         assert!(is_web_link("HTTP://example.com"));
         assert!(!is_web_link("file:///C:/Windows/system32/calc.exe"));
         assert!(!is_web_link("cmd.exe /c del"));
