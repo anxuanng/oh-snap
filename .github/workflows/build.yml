@@ -43,12 +43,14 @@ jobs:
           tar -czf oh-snap-linux-${{ matrix.arch }}.tar.gz -C target/release oh-snap
           sha256sum oh-snap-linux-${{ matrix.arch }}.tar.gz | tee oh-snap-linux-${{ matrix.arch }}.sha256
 
+      # Consumed immediately by the release job; keep retention at 1 day so build artifacts never fill org storage.
       - uses: actions/upload-artifact@v4
         with:
           name: oh-snap-linux-${{ matrix.arch }}
           path: |
             oh-snap-linux-${{ matrix.arch }}.tar.gz
             oh-snap-linux-${{ matrix.arch }}.sha256
+          retention-days: 1
 
   macos:
     # The universal app. With the signing secrets it gets a Developer ID signature, and a
@@ -107,6 +109,7 @@ jobs:
             target/x86_64-apple-darwin/release/oh-snap \
             dist
 
+      # Consumed immediately by the release job; keep retention at 1 day so build artifacts never fill org storage.
       - name: Upload the app
         uses: actions/upload-artifact@v4
         with:
@@ -115,6 +118,7 @@ jobs:
             dist/oh-snap-macos.zip
             dist/oh-snap-macos.dmg
           if-no-files-found: error
+          retention-days: 1
 
   windows:
     runs-on: windows-latest
@@ -144,11 +148,13 @@ jobs:
           $log = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'oh-snap/oh-snap.log'
           if (-not (Select-String -Path $log -Pattern 'crash in .*exception' -Quiet)) { throw "the crash left no line in the log" }
 
+      # Consumed immediately by the release job; keep retention at 1 day so build artifacts never fill org storage.
       - uses: actions/upload-artifact@v4
         with:
           name: oh-snap-windows
           path: target/release/oh-snap.exe
           if-no-files-found: error
+          retention-days: 1
 
   release:
     # One release with every OS's file and one SHA256SUMS.txt that lists them all.
