@@ -263,14 +263,15 @@ MIT. The bundled JetBrains Mono font is under the SIL Open Font License, in `ass
     </picture>
   </a>
   <br>
-  <sub>Made by CodePawl, an independent 3D studio in Vietnam.</sub>
+  <sub>Made by CodePawl, a 3D research company in Vietnam.</sub>
   <br>
   <sub>
-    <a href="https://codepawl.com">Website</a> ·
-    <a href="https://x.com/codepawl">X</a> ·
-    <a href="https://github.com/codepawl">GitHub</a> ·
-    <a href="https://huggingface.co/codepawl">Hugging Face</a> ·
-    <a href="https://www.youtube.com/@codepawlhq">YouTube</a> ·
-    <a href="https://www.threads.com/@codepawl">Threads</a>
+    <a href="https://codepawl.com">Website</a> |
+    <a href="https://x.com/codepawl">X</a> |
+    <a href="https://github.com/codepawl">GitHub</a> |
+    <a href="https://huggingface.co/codepawl">Hugging Face</a> |
+    <a href="https://www.youtube.com/@codepawlhq">YouTube</a> |
+    <a href="https://www.threads.com/@codepawl">Threads</a> |
+      <a href="https://www.linkedin.com/company/codepawl/">LinkedIn</a>
   </sub>
 </p>
