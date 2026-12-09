@@ -50,8 +50,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT INT TERM
 
 echo "downloading $asset"
-curl -fsSL -o "$work/$asset" "$release_url/$asset" || fail "download failed: $release_url/$asset"
-curl -fsSL -o "$work/SHA256SUMS.txt" "$release_url/SHA256SUMS.txt" || fail "download failed: SHA256SUMS.txt"
+curl --proto "=https" --tlsv1.2 -fsSL -o "$work/$asset" "$release_url/$asset" || fail "download failed: $release_url/$asset"
+curl --proto "=https" --tlsv1.2 -fsSL -o "$work/SHA256SUMS.txt" "$release_url/SHA256SUMS.txt" || fail "download failed: SHA256SUMS.txt"
 
 expected=$(grep " \*\{0,1\}$asset\$" "$work/SHA256SUMS.txt" | cut -d ' ' -f 1 | head -n 1)
 [ -n "$expected" ] || fail "SHA256SUMS.txt has no entry for $asset"

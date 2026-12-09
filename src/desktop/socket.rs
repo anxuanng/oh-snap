@@ -47,12 +47,17 @@ pub fn parse_command(line: &str) -> Option<Trigger> {
 
 #[cfg(unix)]
 mod unix {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
 
     use super::{parse_command, socket_path};
     use crate::desktop::platform::Trigger;
+
+    const READ_TIMEOUT: Duration = Duration::from_secs(2);
+    /// The longest command is `recent` with a path; PATH_MAX is 4096 on Linux.
+    const LONGEST_COMMAND: u64 = 8192;
 
     /// Sends one command to a running daemon and returns its answer.
     pub fn send(line: &str) -> Result<String, String> {
@@ -76,6 +81,9 @@ mod unix {
         }
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+            // Closed to other users before the socket exists: between `bind` and the
+            // `set_permissions` below, the socket has whatever the umask leaves it.
+            let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700));
         }
         // A socket file left by a daemon that did not shut down cleanly.
         let _ = std::fs::remove_file(&path);
@@ -94,7 +102,10 @@ mod unix {
         let Ok(reader) = stream.try_clone() else {
             return;
         };
-        if BufReader::new(reader).read_line(&mut line).is_err() {
+        // One thread answers everyone in turn: a client that connects and sends nothing, or
+        // never ends its line, must not hold the daemon's socket forever.
+        let _ = reader.set_read_timeout(Some(READ_TIMEOUT));
+        if BufReader::new(reader.take(LONGEST_COMMAND)).read_line(&mut line).is_err() {
             return;
         }
         let reply = match parse_command(&line) {
