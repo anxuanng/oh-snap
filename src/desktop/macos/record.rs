@@ -239,9 +239,9 @@ pub fn start_recording(
     let displays = sck::displays_of(&content);
     let display_rects: Vec<PointRect> = displays.iter().map(|display| sck::display_rect(display)).collect();
     let scales: Vec<f64> = displays.iter().map(|display| sck::pixel_scale(display)).collect();
-    let desktop_scale = pure::desktop_scale(&scales);
+    let layout: Vec<pure::Display> = display_rects.iter().zip(&scales).map(|(rect, scale)| pure::Display { rect: *rect, scale: *scale }).collect();
 
-    let area_points = pure::pixels_to_points(area, desktop_scale);
+    let area_points = pure::desktop_pixels_to_points(area, &layout);
     let index = pure::display_for_area(area_points, &display_rects).ok_or("the area is not on any screen")?;
     let display_rect = display_rects[index];
     let display_scale = scales[index];
