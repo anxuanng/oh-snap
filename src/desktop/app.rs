@@ -612,6 +612,10 @@ impl App {
         for (index, screen) in state.screens().iter().enumerate() {
             self.open_overlay_window(event_loop, index, screen);
         }
+        // A session with no window can never end, and every later shortcut is ignored while one is open.
+        if !self.windows.values().any(|managed| matches!(managed.kind, Kind::Overlay(_))) {
+            return self.show_failure(event_loop, "snip failed", "cannot open the overlay window");
+        }
         self.session = Some(state);
         self.redraw_all_overlays();
     }
@@ -858,27 +862,41 @@ impl App {
         if let Some(folder) = path.parent() {
             let _ = std::fs::create_dir_all(folder);
         }
+        let layout = BarLayout::new(&self.fonts, scale);
+        // The bar opens first: the recorder leaves out the windows this program has when it starts.
+        let Some(bar) = self.open_recording_bar(event_loop, area, &layout) else {
+            return self.show_failure(event_loop, "recording failed", "cannot open the recording bar");
+        };
         let handle = match self.platform.start_recording(area, options, &path) {
             Ok(handle) => handle,
-            Err(error) => return self.show_failure(event_loop, "recording failed", &error),
+            Err(error) => {
+                self.close_window(bar);
+                return self.show_failure(event_loop, "recording failed", &error);
+            }
         };
-        let layout = BarLayout::new(&self.fonts, scale);
-        // Under the area, or above it when there is no room below.
-        let below = f64::from(area.1) + f64::from(area.3) + SCREEN_MARGIN;
-        let left = f64::from(area.0) + (f64::from(area.2) - f64::from(layout.width)) / 2.0;
+        self.recording = Some(ActiveRecording { handle, bar, layout, started: Instant::now(), paused_since: None, paused_total: Duration::ZERO, hovered: None });
+    }
+
+    fn open_recording_bar(&mut self, event_loop: &ActiveEventLoop, area: (i32, i32, u32, u32), layout: &BarLayout) -> Option<WindowId> {
+        let centre = (area.0 + area.2 as i32 / 2, area.1 + area.3 as i32 / 2);
+        let monitor = event_loop
+            .available_monitors()
+            .map(|monitor| (monitor.position().x, monitor.position().y, monitor.size().width, monitor.size().height))
+            .find(|monitor| centre.0 >= monitor.0 && centre.0 < monitor.0 + monitor.2 as i32 && centre.1 >= monitor.1 && centre.1 < monitor.1 + monitor.3 as i32)
+            .unwrap_or(area);
+        let (left, top) = recording_bar::bar_origin(area, (layout.width, layout.height), monitor, SCREEN_MARGIN);
         let attributes = Window::default_attributes()
             .with_title("oh-snap recording")
             .with_decorations(false)
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
-            .with_position(PhysicalPosition::new(left.max(0.0), below))
+            .with_position(PhysicalPosition::new(left, top))
             .with_inner_size(PhysicalSize::new(layout.width, layout.height));
-        let bar = event_loop.create_window(attributes).ok().and_then(|window| self.make_window(event_loop, window, Kind::Bar));
-        let Some(bar) = bar else {
-            let _ = handle.stop();
-            return self.show_failure(event_loop, "recording failed", "cannot open the recording bar");
-        };
-        self.recording = Some(ActiveRecording { handle, bar, layout, started: Instant::now(), paused_since: None, paused_total: Duration::ZERO, hovered: None });
+        let window = event_loop.create_window(attributes).ok()?;
+        // On the bottom edge of a full-screen recording the bar would sit under the Dock.
+        #[cfg(target_os = "macos")]
+        crate::desktop::macos::cover_menu_bar(&window);
+        self.make_window(event_loop, window, Kind::Bar)
     }
 
     fn toggle_pause(&mut self) {

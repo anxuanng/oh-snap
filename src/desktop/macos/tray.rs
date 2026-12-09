@@ -180,7 +180,13 @@ pub fn listen(sender: Sender) -> Result<(), String> {
         refresh_recent();
     }));
     // The menu opens on a click, so the list is fresh when it shows.
-    TrayIconEvent::set_event_handler(Some(|_: TrayIconEvent| refresh_recent()));
+    // Moving the pointer over the icon sends events too, and a refresh reads the history folder.
+    TrayIconEvent::set_event_handler(Some(|event: TrayIconEvent| {
+        if matches!(event, TrayIconEvent::Click { .. }) {
+            refresh_recent();
+        }
+    }));
+
 
     // Neither handle may be dropped while the program runs.
     std::mem::forget(Registered { _hotkeys: hotkeys, _tray: tray });

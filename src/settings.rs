@@ -106,6 +106,19 @@ impl Settings {
     }
 }
 
+/// `~/Pictures` as people write it in the settings file. Nothing else expands `~` for a path
+/// read from a file, and the tray process does not start in the home folder.
+fn expand_home(path: &str) -> PathBuf {
+    expand_home_in(path, std::env::var_os("HOME"))
+}
+
+fn expand_home_in(path: &str, home: Option<std::ffi::OsString>) -> PathBuf {
+    match (path.strip_prefix("~/"), home.filter(|home| !home.is_empty())) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
 fn settings_path() -> PathBuf {
     crate::folders::config_folder().join("settings.toml")
 }
@@ -154,7 +167,7 @@ fn apply(settings: &mut Settings, key: &str, value: &str) {
             (Some("off"), _) | (_, Some(false)) => settings.particles = ParticleMode::Off,
             _ => {}
         },
-        "save_folder" => settings.save_folder = text.filter(|path| !path.is_empty()).map(PathBuf::from),
+        "save_folder" => settings.save_folder = text.filter(|path| !path.is_empty()).map(expand_home),
         "file_format" => match text {
             Some("png") => settings.file_format = FileFormat::Png,
             Some("jpeg") => settings.file_format = FileFormat::Jpeg,
@@ -272,6 +285,15 @@ mod tests {
     const CONFIG_VARIABLE: &str = "HOME";
     #[cfg(all(unix, not(target_os = "macos")))]
     const CONFIG_VARIABLE: &str = "XDG_CONFIG_HOME";
+
+    #[test]
+    fn a_save_folder_under_the_home_sign_is_inside_the_home_folder() {
+        let home = Some(std::ffi::OsString::from("/Users/someone"));
+        assert_eq!(expand_home_in("~/Pictures/snips", home.clone()), PathBuf::from("/Users/someone/Pictures/snips"));
+        assert_eq!(expand_home_in("/tmp/snips", home.clone()), PathBuf::from("/tmp/snips"));
+        assert_eq!(expand_home_in("~other/snips", home), PathBuf::from("~other/snips"));
+        assert_eq!(expand_home_in("~/Pictures", None), PathBuf::from("~/Pictures"));
+    }
 
     #[test]
     fn every_setting_survives_save_and_load() {

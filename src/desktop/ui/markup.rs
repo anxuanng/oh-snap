@@ -478,6 +478,8 @@ pub struct MarkupState {
     session: Session,
     cursor: (f32, f32),
     ending: Option<Ending>,
+    /// The frozen screen with the shade around the area: the same on every paint.
+    backdrop: std::cell::OnceCell<Pixmap>,
 }
 
 impl MarkupState {
@@ -494,6 +496,7 @@ impl MarkupState {
             image,
             cursor: (-1.0, -1.0),
             ending: None,
+            backdrop: std::cell::OnceCell::new(),
         })
     }
 
@@ -591,8 +594,7 @@ impl MarkupState {
     }
 
     pub fn render(&self, fonts: &Fonts, pixmap: &mut Pixmap) {
-        canvas::draw_fitted(pixmap, &self.frame);
-        self.draw_shade(pixmap);
+        self.draw_backdrop(pixmap);
 
         let mut layer = self.base.clone();
         for annotation in self.session.annotations().iter().chain(self.session.live_annotations().iter()) {
@@ -602,6 +604,22 @@ impl MarkupState {
         canvas::stroke_rounded(pixmap, self.area.inset(-self.scale), 0.0, theme::accent(), self.scale);
 
         self.draw_bar(pixmap, fonts, &self.bar(fonts));
+    }
+
+    /// Shading the whole screen costs far more than copying it, and the area never moves, so
+    /// the shaded screen is made once.
+    fn draw_backdrop(&self, pixmap: &mut Pixmap) {
+        if pixmap.width() != self.frame.width() || pixmap.height() != self.frame.height() {
+            // A window the compositor sized differently from the screenshot: scale, then shade.
+            canvas::draw_fitted(pixmap, &self.frame);
+            return self.draw_shade(pixmap);
+        }
+        let backdrop = self.backdrop.get_or_init(|| {
+            let mut backdrop = self.frame.clone();
+            self.draw_shade(&mut backdrop);
+            backdrop
+        });
+        pixmap.data_mut().copy_from_slice(backdrop.data());
     }
 
     fn draw_shade(&self, pixmap: &mut Pixmap) {
@@ -899,5 +917,47 @@ mod tests {
         state.render(&fonts, &mut pixmap);
         testing::write_preview("draw-toolbar", &pixmap);
         assert_eq!(state.session().annotations().len(), 5);
+    }
+
+    #[test]
+    fn the_cached_backdrop_draws_the_same_pixels_as_shading_each_time() {
+        let screen = testing::sample_image(640, 400);
+        let area = (120, 100, 300, 200);
+        let image = crate::desktop::ui::canvas::crop_image(&screen, area);
+        let state = MarkupState::new(&screen, 1.0, area, image).expect("state");
+        let mut shaded_each_time = Pixmap::new(640, 400).unwrap();
+        canvas::draw_fitted(&mut shaded_each_time, &state.frame);
+        state.draw_shade(&mut shaded_each_time);
+        let mut cached = Pixmap::new(640, 400).unwrap();
+        state.draw_backdrop(&mut cached);
+        state.draw_backdrop(&mut cached);
+        assert!(cached.data() == shaded_each_time.data());
+    }
+
+    /// Prints what one frame of draw mode costs on a 2560 x 1664 screen:
+    /// `cargo test --release -- --ignored --nocapture measures_one_draw_frame`.
+    #[test]
+    #[ignore]
+    fn measures_one_draw_frame() {
+        let fonts = Fonts::load();
+        let screen = testing::sample_image(2560, 1664);
+        let area = (400, 300, 1200, 800);
+        let image = crate::desktop::ui::canvas::crop_image(&screen, area);
+        let mut state = MarkupState::new(&screen, 2.0, area, image).expect("state");
+        let mut pixmap = Pixmap::new(2560, 1664).unwrap();
+        let frames = 60;
+        let started = std::time::Instant::now();
+        for _ in 0..frames {
+            canvas::draw_fitted(&mut pixmap, &state.frame);
+            state.draw_shade(&mut pixmap);
+        }
+        let shaded_each_time = started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+        let started = std::time::Instant::now();
+        for frame in 0..frames {
+            state.mouse_moved(500.0 + frame as f32 * 10.0, 400.0 + frame as f32 * 5.0);
+            state.render(&fonts, &mut pixmap);
+        }
+        let whole_frame = started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+        println!("backdrop shaded each time: {shaded_each_time:.2} ms; whole frame with the cached backdrop: {whole_frame:.2} ms");
     }
 }
