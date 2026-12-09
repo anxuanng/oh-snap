@@ -42,7 +42,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-    GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowLongW,
+    GWL_EXSTYLE, GWLP_USERDATA, GetCursorPos, GetMessageW, PostQuitMessage, GetWindowLongPtrW, GetWindowLongW,
     GetWindowThreadProcessId, IDC_ARROW, IDC_CROSS, IsIconic, IsWindowVisible, LoadCursorW, MSG,
     SW_SHOW, SetCursor, SetCursorPos, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
     TranslateMessage, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
@@ -338,6 +338,7 @@ pub fn select_area(graphics: &Graphics, screenshot: &Screenshot, options: Overla
     while !state.done {
         let got_message = unsafe { GetMessageW(&mut message, None, 0, 0) };
         if got_message.0 <= 0 {
+            pass_quit_on(got_message.0, &message);
             break;
         }
         unsafe {
@@ -1480,6 +1481,17 @@ pub(crate) fn mode_icon(mode: Mode) -> char {
         Mode::Freeform => crate::icons::FREEFORM,
     }
 }
+
+/// A window that runs its own message loop takes WM_QUIT out of the queue when it reads it,
+/// so the tray's loop would never see it and the process would stay. Posting it again lets
+/// every loop above this one end too. `got_message` is what `GetMessageW` returned: 0 is
+/// WM_QUIT, below 0 is an error and not a reason to quit.
+pub fn pass_quit_on(got_message: i32, message: &MSG) {
+    if got_message == 0 {
+        unsafe { PostQuitMessage(message.wParam.0 as i32) };
+    }
+}
+
 
 #[cfg(test)]
 mod tests {

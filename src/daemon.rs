@@ -875,11 +875,16 @@ fn text_card(text: &str) -> CardMessage {
 
 /// Keeps windows painting while the daemon waits, unlike a plain sleep.
 fn pump_messages_for(duration: std::time::Duration) {
-    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW, WM_QUIT};
     let deadline = std::time::Instant::now() + duration;
     let mut message = MSG::default();
     while std::time::Instant::now() < deadline {
         while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if message.message == WM_QUIT {
+                // Taken out of the queue here, so the tray's loop needs it posted again.
+                unsafe { PostQuitMessage(message.wParam.0 as i32) };
+                return;
+            }
             unsafe {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);

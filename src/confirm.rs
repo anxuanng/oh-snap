@@ -158,7 +158,9 @@ pub fn ask(graphics: &Graphics, image: &Image, near: PixelRect, save_folder: &Pa
 
     let mut message = MSG::default();
     while dialog.choice.is_none() {
-        if unsafe { GetMessageW(&mut message, None, 0, 0) }.0 <= 0 {
+        let got_message = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if got_message.0 <= 0 {
+            crate::overlay::pass_quit_on(got_message.0, &message);
             break;
         }
         unsafe {
