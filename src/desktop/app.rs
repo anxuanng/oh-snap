@@ -40,6 +40,8 @@ enum UserEvent {
     Trigger(Trigger),
     FileReady { label: &'static str, result: Result<PathBuf, String> },
     Updated(Result<UpdateResult, String>),
+    /// A stopped recording has been written, or could not be.
+    Recorded { result: Result<PathBuf, String>, length: Duration },
 }
 
 enum Kind {
@@ -97,6 +99,8 @@ struct ActiveRecording {
     paused_since: Option<Instant>,
     paused_total: Duration,
     hovered: Option<BarAction>,
+    /// The clock text, paused state and hovered button the bar last asked to draw.
+    drawn: Option<(String, bool, Option<BarAction>)>,
 }
 
 impl ActiveRecording {
@@ -137,6 +141,9 @@ struct App {
     command: bool,
     next_update_check: Option<Instant>,
     update_running: bool,
+    /// A stopped recording is still being written on its own thread.
+    saving_recording: bool,
+    quit_after_saving: bool,
 }
 
 /// Runs the app until `Trigger::Quit`. `first` is a trigger to act on at once; with
@@ -184,6 +191,8 @@ pub fn run(first: Option<(Trigger, bool)>, overrides: Overrides, offer_setup: bo
         command: false,
         next_update_check,
         update_running: false,
+        saving_recording: false,
+        quit_after_saving: false,
     };
     let result = event_loop.run_app(&mut app).map_err(|error| error.to_string());
     socket::remove();
@@ -245,6 +254,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 Err(error) => self.show_failure(event_loop, label, &error),
             },
+            UserEvent::Recorded { result, length } => self.recording_saved(event_loop, result, length),
             UserEvent::Updated(result) => {
                 self.update_running = false;
                 match result {
@@ -347,7 +357,7 @@ fn overlay_key(key: &LogicalKey) -> Option<Key> {
 
 impl App {
     fn busy(&self) -> bool {
-        self.session.is_some() || self.markup.is_some() || self.trim.is_some() || self.recording.is_some() || self.delayed.is_some()
+        self.session.is_some() || self.markup.is_some() || self.trim.is_some() || self.recording.is_some() || self.saving_recording || self.delayed.is_some()
     }
 
     fn handle_trigger(&mut self, event_loop: &ActiveEventLoop, trigger: Trigger) {
@@ -356,7 +366,12 @@ impl App {
                 if self.recording.is_some() {
                     self.stop_recording(event_loop);
                 }
-                event_loop.exit();
+                // Leaving now would cut off the file that is being written.
+                if self.saving_recording {
+                    self.quit_after_saving = true;
+                } else {
+                    event_loop.exit();
+                }
             }
             Trigger::Record if self.recording.is_some() => self.stop_recording(event_loop),
             Trigger::Report => self.open_report(),
@@ -541,7 +556,7 @@ impl App {
         }
         let bar_action = self.recording.as_ref().filter(|recording| recording.bar == id).and_then(|recording| recording.layout.action_at(x, y));
         match bar_action {
-            Some(BarAction::Pause) => self.toggle_pause(),
+            Some(BarAction::Pause) => self.toggle_pause(event_loop),
             Some(BarAction::Stop) => self.stop_recording(event_loop),
             None => {}
         }
@@ -646,7 +661,7 @@ impl App {
     }
 
     fn finish_one_shot(&mut self, event_loop: &ActiveEventLoop) {
-        if self.one_shot && self.recording.is_none() {
+        if self.one_shot && self.recording.is_none() && !self.saving_recording {
             event_loop.exit();
         }
     }
@@ -726,8 +741,16 @@ impl App {
             return;
         };
         match event {
-            WindowEvent::CursorMoved { position, .. } => markup.mouse_moved(position.x as f32, position.y as f32),
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x as f32, position.y as f32);
+                let changes_view = markup.move_changes_view(x, y, &self.fonts);
+                markup.mouse_moved(x, y);
+                if !changes_view {
+                    return;
+                }
+            }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => markup.mouse_pressed(&self.fonts),
+
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => markup.mouse_released(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => match overlay_key(&event.logical_key) {
                 Some(key) => markup.key_pressed(key, shift, command),
@@ -830,12 +853,12 @@ impl App {
     }
 
     fn copy_recent(&mut self, event_loop: &ActiveEventLoop, path: PathBuf) {
-        let image = match crate::image_file::load_png(&path) {
+        let image = match crate::image_file::load_png_keeping_clear_pixels(&path) {
             Ok(image) => image,
             Err(error) => return self.show_failure(event_loop, "cannot open it", &error.to_string()),
         };
-        let png = output::encode_png(&image).unwrap_or_default();
-        if let Err(error) = self.platform.copy_image(&image, &png) {
+        let copied = output::encode_png(&image).map_err(|error| error.to_string()).and_then(|png| self.platform.copy_image(&image, &png));
+        if let Err(error) = copied {
             return self.show_failure(event_loop, "copy failed", &error);
         }
         let content = CardContent {
@@ -874,7 +897,7 @@ impl App {
                 return self.show_failure(event_loop, "recording failed", &error);
             }
         };
-        self.recording = Some(ActiveRecording { handle, bar, layout, started: Instant::now(), paused_since: None, paused_total: Duration::ZERO, hovered: None });
+        self.recording = Some(ActiveRecording { handle, bar, layout, started: Instant::now(), paused_since: None, paused_total: Duration::ZERO, hovered: None, drawn: None });
     }
 
     fn open_recording_bar(&mut self, event_loop: &ActiveEventLoop, area: (i32, i32, u32, u32), layout: &BarLayout) -> Option<WindowId> {
@@ -899,29 +922,59 @@ impl App {
         self.make_window(event_loop, window, Kind::Bar)
     }
 
-    fn toggle_pause(&mut self) {
+    fn toggle_pause(&mut self, event_loop: &ActiveEventLoop) {
         let Some(recording) = self.recording.as_mut() else {
             return;
         };
-        match recording.paused_since.take() {
-            Some(since) => {
-                recording.paused_total += since.elapsed();
-                recording.handle.pause(false);
-            }
-            None => {
-                recording.paused_since = Some(Instant::now());
-                recording.handle.pause(true);
-            }
+        // The bar changes only once the recorder did: a bar that says "recording" over a
+        // recorder that did not resume loses everything from here on without a sign.
+        let failure = match recording.paused_since {
+            Some(since) => match recording.handle.pause(false) {
+                Ok(()) => {
+                    recording.paused_total += since.elapsed();
+                    recording.paused_since = None;
+                    None
+                }
+                Err(error) => Some(("cannot resume", error)),
+            },
+            None => match recording.handle.pause(true) {
+                Ok(()) => {
+                    recording.paused_since = Some(Instant::now());
+                    None
+                }
+                Err(error) => Some(("cannot pause", error)),
+            },
+        };
+        if let Some((headline, error)) = failure {
+            self.show_failure(event_loop, headline, &error);
         }
     }
 
-    fn stop_recording(&mut self, event_loop: &ActiveEventLoop) {
+    /// Closes the bar and finishes the file on another thread: joining the pieces of a long
+    /// recording takes seconds, and the tray must keep answering meanwhile.
+    fn stop_recording(&mut self, _event_loop: &ActiveEventLoop) {
         let Some(recording) = self.recording.take() else {
             return;
         };
         let length = recording.elapsed();
         self.close_window(recording.bar);
-        match recording.handle.stop() {
+        self.saving_recording = true;
+        let handle = recording.handle;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(UserEvent::Recorded { result: handle.stop(), length });
+        });
+    }
+
+    fn recording_saved(&mut self, event_loop: &ActiveEventLoop, result: Result<PathBuf, String>, length: Duration) {
+        self.saving_recording = false;
+        if self.quit_after_saving {
+            if let Err(error) = &result {
+                crate::log::write(&format!("recording failed: {error}"));
+            }
+            return event_loop.exit();
+        }
+        match result {
             Ok(path) => {
                 if self.one_shot {
                     println!("{}", path.display());
@@ -942,11 +995,19 @@ impl App {
         self.finish_one_shot(event_loop);
     }
 
+    /// The bar shows whole seconds, so it is drawn again only when the clock text or the
+    /// paused state or the hovered button changed, not on every tick.
     fn tick_recording(&mut self) {
-        if let Some(recording) = &self.recording {
-            if let Some(managed) = self.windows.get(&recording.bar) {
-                managed.window.request_redraw();
-            }
+        let Some(recording) = self.recording.as_mut() else {
+            return;
+        };
+        let showing = (recording_bar::format_time(recording.elapsed().as_millis() as u64), recording.paused_since.is_some(), recording.hovered);
+        if recording.drawn.as_ref() == Some(&showing) {
+            return;
+        }
+        recording.drawn = Some(showing);
+        if let Some(managed) = self.windows.get(&recording.bar) {
+            managed.window.request_redraw();
         }
     }
 
@@ -1056,7 +1117,7 @@ impl App {
         match (action, path) {
             (CardAction::Open, Some(path)) => self.platform.open(&path),
             (CardAction::Folder, Some(path)) => self.platform.reveal(&path),
-            (CardAction::Copy, _) => self.copy_card_image(),
+            (CardAction::Copy, _) => self.copy_card_image(event_loop),
             (CardAction::Report, _) => self.open_report(),
             (CardAction::Gif, Some(path)) => self.make_in_background("gif ready", move |platform| platform.make_gif(&path)),
             (CardAction::Trim, Some(path)) => match length {
@@ -1190,13 +1251,14 @@ impl App {
         self.make_in_background("trim saved", move |platform| platform.trim(&path, from, to));
     }
 
-    fn copy_card_image(&mut self) {
+    fn copy_card_image(&mut self, event_loop: &ActiveEventLoop) {
         let Some(image) = self.card.as_ref().and_then(|card| card.image.as_ref()) else {
             return;
         };
-        let png = output::encode_png(image).unwrap_or_default();
-        if let Err(error) = self.platform.copy_image(image, &png) {
+        let copied = output::encode_png(image).map_err(|error| error.to_string()).and_then(|png| self.platform.copy_image(image, &png));
+        if let Err(error) = copied {
             crate::log::write(&format!("copy: {error}"));
+            self.show_failure(event_loop, "copy failed", &error);
         }
     }
 

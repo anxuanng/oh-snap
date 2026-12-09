@@ -236,9 +236,30 @@ pub fn old_bundle_path(installed_bundle: &Path) -> PathBuf {
     installed_bundle.with_file_name("oh-snap.app.old")
 }
 
+/// What stopping a recording reports. The pieces that finished are worth keeping even when
+/// the last one, or the stream itself, ended badly; with none left there is nothing to save.
+pub fn stop_outcome(finished_pieces: usize, ended: Result<(), String>, stopped: Result<(), String>) -> Result<(), String> {
+    if finished_pieces > 0 {
+        return Ok(());
+    }
+    ended?;
+    stopped?;
+    Err("nothing was recorded".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_keeps_the_pieces_that_finished() {
+        let failed = || Err::<(), String>("the recording file did not finish".into());
+        assert_eq!(stop_outcome(2, failed(), Ok(())), Ok(()));
+        assert_eq!(stop_outcome(1, Ok(()), failed()), Ok(()));
+        assert_eq!(stop_outcome(0, failed(), Ok(())), failed());
+        assert_eq!(stop_outcome(0, Ok(()), failed()), failed());
+        assert_eq!(stop_outcome(0, Ok(()), Ok(())), Err("nothing was recorded".into()));
+    }
 
     #[test]
     fn reads_the_signing_team_and_refuses_ad_hoc() {

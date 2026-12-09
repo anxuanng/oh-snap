@@ -4,7 +4,19 @@ use std::path::Path;
 
 use crate::output::Image;
 
+/// The picture with clear areas shown over ink, the editor's background.
 pub fn load_png(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
+    load(path, false)
+}
+
+/// The picture as it was saved: a freeform snip keeps its clear outside, so copying it again
+/// gives the same picture as the first copy did.
+#[cfg_attr(windows, allow(dead_code))]
+pub fn load_png_keeping_clear_pixels(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
+    load(path, true)
+}
+
+fn load(path: &Path, keep_clear_pixels: bool) -> Result<Image, Box<dyn std::error::Error>> {
     let file = std::fs::File::open(path)?;
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
     // Palette, grey and 16-bit images all come out as 8-bit colour.
@@ -19,7 +31,10 @@ pub fn load_png(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
     match frame.color_type {
         png::ColorType::Rgba => {
             for pixel in pixels.chunks_exact(4) {
-                // Transparent areas are shown over ink, the editor's background.
+                if keep_clear_pixels {
+                    bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                    continue;
+                }
                 let alpha = pixel[3] as u32;
                 let blend = |channel: u8, ink: u32| ((channel as u32 * alpha + ink * (255 - alpha)) / 255) as u8;
                 bgra.extend_from_slice(&[blend(pixel[2], 0x1D), blend(pixel[1], 0x1E), blend(pixel[0], 0x1F), 255]);
@@ -47,4 +62,22 @@ pub fn load_png(path: &Path) -> Result<Image, Box<dyn std::error::Error>> {
         height: frame.height,
         bgra,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_freeform_snip_keeps_its_clear_outside_when_read_back() {
+        let mut snip = Image { width: 2, height: 1, bgra: vec![10, 20, 30, 255, 255, 255, 255, 0] };
+        let path = std::env::temp_dir().join(format!("oh-snap-clear-pixels-{}.png", std::process::id()));
+        std::fs::write(&path, crate::output::encode_png(&snip).unwrap()).unwrap();
+        let kept = load_png_keeping_clear_pixels(&path).unwrap();
+        let over_ink = load_png(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(kept.bgra, snip.bgra);
+        snip.bgra[4..8].copy_from_slice(&[0x1D, 0x1E, 0x1F, 255]);
+        assert_eq!(over_ink.bgra, snip.bgra);
+    }
 }
