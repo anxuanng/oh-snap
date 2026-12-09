@@ -54,6 +54,8 @@ struct Managed {
     surface: Surface<OwnedDisplayHandle, Arc<Window>>,
     kind: Kind,
     cursor: (f32, f32),
+    /// The last frame's pixels, kept so a screen-sized buffer is not allocated on every paint.
+    scratch: Option<Pixmap>,
 }
 
 /// What a card shows and what its buttons act on.
@@ -378,7 +380,7 @@ impl App {
         let context = self.context.as_ref()?;
         let surface = Surface::new(context, window.clone()).ok()?;
         let id = window.id();
-        self.windows.insert(id, Managed { window, surface, kind, cursor: (0.0, 0.0) });
+        self.windows.insert(id, Managed { window, surface, kind, cursor: (0.0, 0.0), scratch: None });
         let _ = event_loop;
         Some(id)
     }
@@ -430,9 +432,16 @@ impl App {
         let (Some(width), Some(height)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return;
         };
-        let Some(mut pixmap) = Pixmap::new(size.width, size.height) else {
+        let kept = managed.scratch.take().filter(|pixmap| pixmap.width() == size.width && pixmap.height() == size.height);
+        let reused = kept.is_some();
+        let Some(mut pixmap) = kept.or_else(|| Pixmap::new(size.width, size.height)) else {
             return;
         };
+        // The snipping overlay paints every pixel itself; the other views start from clear.
+        let paints_everything = matches!(managed.kind, Kind::Overlay(_)) && self.markup.is_none() && self.session.is_some();
+        if reused && !paints_everything {
+            pixmap.fill(tiny_skia::Color::TRANSPARENT);
+        }
         match managed.kind {
             Kind::Overlay(index) => {
                 if let Some(markup) = &self.markup {
@@ -462,9 +471,10 @@ impl App {
             return;
         }
         if let Ok(mut buffer) = managed.surface.buffer_mut() {
-            buffer.copy_from_slice(&canvas::to_argb_words(&pixmap));
+            canvas::write_argb_words(&pixmap, &mut buffer);
             let _ = buffer.present();
         }
+        managed.scratch = Some(pixmap);
     }
 
     // ------------------------------------------------------------ input
