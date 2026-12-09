@@ -13,7 +13,8 @@
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 const MANIFEST: &str = "addon.toml";
@@ -157,9 +158,35 @@ fn parse_result(value: &str) -> Result<ResultKind, String> {
     }
 }
 
+fn read_in_background<Pipe: std::io::Read + Send + 'static>(pipe: Option<Pipe>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
+}
+
+/// `child` is only cmd.exe; the program it started would outlive a plain kill of the shell.
+fn stop_with_children(child: &mut Child) {
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Runs the add-on on a PNG file and turns its output into what the manifest promises.
 pub fn run(addon: &Addon, png_path: &Path) -> Result<AddonOutput, String> {
-    let out_path = std::env::temp_dir().join(format!("oh-snap-addon-{}.png", std::process::id()));
+    // Numbered as well: two runs in one process must not write the same file.
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let run_number = RUNS.fetch_add(1, Ordering::Relaxed);
+    let out_path = std::env::temp_dir().join(format!("oh-snap-addon-{}-{run_number}.png", std::process::id()));
     let _ = std::fs::remove_file(&out_path);
     let command_line = addon
         .command
@@ -179,24 +206,27 @@ pub fn run(addon: &Addon, png_path: &Path) -> Result<AddonOutput, String> {
         .spawn()
         .map_err(|error| format!("could not start: {error}"))?;
 
+    // Read while it runs: an add-on that prints more than the pipe holds would otherwise
+    // wait for a reader that only comes after it has ended.
+    let stdout_reader = read_in_background(child.stdout.take());
+    let stderr_reader = read_in_background(child.stderr.take());
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > TIMEOUT => {
-                let _ = child.kill();
+                stop_with_children(&mut child);
                 return Err(format!("stopped after {} s", TIMEOUT.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(30)),
             Err(error) => return Err(error.to_string()),
         }
-    }
-    let output = child.wait_with_output().map_err(|error| error.to_string())?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    };
+    let stdout = String::from_utf8_lossy(&stdout_reader.join().unwrap_or_default()).trim().to_string();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_reader.join().unwrap_or_default()).into_owned();
         let reason = stderr.lines().chain(stdout.lines()).find(|line| !line.trim().is_empty()).unwrap_or("");
-        return Err(format!("exited with {}: {}", output.status.code().unwrap_or(-1), reason.trim()));
+        return Err(format!("exited with {}: {}", status.code().unwrap_or(-1), reason.trim()));
     }
     match addon.result {
         ResultKind::Text => Ok(AddonOutput::Text(stdout)),
