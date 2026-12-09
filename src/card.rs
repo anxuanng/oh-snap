@@ -618,7 +618,7 @@ impl CardState {
                 let (headline, path) = match &self.message {
                     CardMessage::Saved { copied, path, .. } => {
                         let headline = match (copied, path.is_some()) {
-                            (true, true) => "copied · saved",
+                            (true, true) => "copied and saved",
                             (true, false) => "copied to clipboard",
                             (false, true) => "saved",
                             (false, false) => "snipped",
@@ -676,14 +676,14 @@ impl CardState {
             CardMessage::Crashed(crash) => {
                 let mark_brush = failure.as_ref().unwrap_or(&accent);
                 draw_mark(&target, Mark::Cross, PADDING, line_top, mark_brush);
-                self.text(&target, "oh-snap crashed · click to report", PADDING + 16.0, line_top, &text);
+                self.text(&target, "oh-snap crashed, click to report", PADDING + 16.0, line_top, &text);
                 // The address at the end is the part worth reading; the card is narrow.
                 let detail = crash.strip_prefix("exception ").unwrap_or(crash);
                 self.text(&target, detail, PADDING + 16.0, line_top + LINE_HEIGHT, &dim);
             }
             CardMessage::QrCode(payload) => {
                 draw_mark(&target, Mark::Check, PADDING, line_top, &accent);
-                let headline = if is_web_link(payload) { "QR code copied · click to open" } else { "QR code copied" };
+                let headline = if is_web_link(payload) { "QR code copied, click to open" } else { "QR code copied" };
                 self.text(&target, headline, PADDING + 16.0, line_top, &text);
                 self.text(&target, payload, PADDING + 16.0, line_top + LINE_HEIGHT, &dim);
             }

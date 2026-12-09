@@ -485,7 +485,7 @@ impl Editor {
             .unwrap_or_else(|| "new snip".into());
         let marker = if self.dirty { "• " } else { "" };
         unsafe {
-            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{marker}{name} · oh-snap")));
+            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(format!("{marker}{name} - oh-snap")));
         }
     }
 

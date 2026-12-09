@@ -866,7 +866,7 @@ fn start_reading_text(hwnd: HWND, image: crate::output::Image) {
 
 fn text_card(text: &str) -> CardMessage {
     let line_count = text.lines().count();
-    let title = if line_count == 1 { "text copied".to_string() } else { format!("text copied · {line_count} lines") };
+    let title = if line_count == 1 { "text copied".to_string() } else { format!("text copied, {line_count} lines") };
     CardMessage::Notice {
         title,
         detail: text.lines().next().unwrap_or_default().to_string(),

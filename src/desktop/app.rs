@@ -791,7 +791,7 @@ impl App {
             return;
         }
         let headline = match (finished.copied, finished.saved_path.is_some()) {
-            (true, true) => "copied · saved",
+            (true, true) => "copied and saved",
             (true, false) => "copied to clipboard",
             (false, true) => "saved",
             (false, false) => "snipped",
