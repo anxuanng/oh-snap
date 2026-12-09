@@ -16,12 +16,24 @@ pub fn load_png_keeping_clear_pixels(path: &Path) -> Result<Image, Box<dyn std::
     load(path, true)
 }
 
-fn load(path: &Path, keep_clear_pixels: bool) -> Result<Image, Box<dyn std::error::Error>> {
+/// 16384 x 16384, a gigabyte once decoded: far above any desktop of several monitors, and
+/// low enough that a file claiming a huge size cannot make the program ask for all memory.
+const MOST_PIXELS: u64 = 16_384 * 16_384;
+
+fn small_enough(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) <= MOST_PIXELS
+}
+
+fn load(path: &Path, keep_clear_pixels: bool)
+ -> Result<Image, Box<dyn std::error::Error>> {
     let file = std::fs::File::open(path)?;
     let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
     // Palette, grey and 16-bit images all come out as 8-bit colour.
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
+    if !small_enough(reader.info().width, reader.info().height) {
+        return Err("the PNG is larger than oh-snap opens".into());
+    }
     let mut buffer = vec![0; reader.output_buffer_size().ok_or("PNG is too large")?];
     let frame = reader.next_frame(&mut buffer)?;
     let pixels = &buffer[..frame.buffer_size()];
@@ -67,6 +79,14 @@ fn load(path: &Path, keep_clear_pixels: bool) -> Result<Image, Box<dyn std::erro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_past_the_size_limit_is_refused() {
+        assert!(small_enough(3 * 7680, 4320));
+        assert!(small_enough(16_384, 16_384));
+        assert!(!small_enough(16_385, 16_384));
+        assert!(!small_enough(u32::MAX, u32::MAX));
+    }
 
     #[test]
     fn a_freeform_snip_keeps_its_clear_outside_when_read_back() {

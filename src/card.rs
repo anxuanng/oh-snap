@@ -179,11 +179,13 @@ pub fn show(graphics: &Graphics, image: Option<&Image>, message: CardMessage, ne
     // capture is too late for DWM to take it off the frame.
     crate::capture::exclude_from_capture(hwnd);
 
+    let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target = create_target(graphics, hwnd, pixel_width, pixel_height, dpi_x as f32)?;
     let thumbnail = match image {
         Some(image) => Some(create_thumbnail(&target, image)?),
         None => None,
     };
+    unfinished.finished();
     let mut state = Box::new(CardState {
         graphics,
         target,

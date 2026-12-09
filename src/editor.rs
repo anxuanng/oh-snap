@@ -152,11 +152,13 @@ pub fn open(graphics: &Graphics, image: Image, path: Option<PathBuf>, standalone
     style_window_frame(hwnd, graphics);
 
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+    let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target = create_target(graphics, hwnd, dpi)?;
     let window_target = target;
     let target: ID2D1RenderTarget = window_target.cast()?;
     let hidden_pixels = annotate::pixelate(&image);
     let canvas = Canvas::new(graphics, &target, &image, &hidden_pixels)?;
+    unfinished.finished();
     let unit = annotate::unit_for(&image);
     let editor = Box::new(Editor {
         graphics,

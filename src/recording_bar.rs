@@ -216,7 +216,9 @@ fn open_bar(graphics: &Graphics, controls: Arc<Controls>, area: PixelRect) -> Re
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
     }
+    let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target = create_target(graphics, hwnd, width, height, dpi_x as f32)?;
+    unfinished.finished();
     let bar = Box::new(Bar {
         graphics,
         controls,

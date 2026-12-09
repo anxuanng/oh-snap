@@ -305,11 +305,13 @@ pub fn select_area(graphics: &Graphics, screenshot: &Screenshot, options: Overla
         );
     }
 
+    let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target: ID2D1RenderTarget = create_target(graphics, hwnd, bounds)?.cast()?;
     let mut cursor_point = POINT::default();
     unsafe { GetCursorPos(&mut cursor_point)? };
     let cursor = (cursor_point.x, cursor_point.y);
     let mut state = OverlayState::new(graphics, screenshot, target, window_rects, options.start_mode, cursor)?;
+    unfinished.finished();
     state.close_after_first_frame = options.close_after_first_frame;
     state.particle_mode = options.particles;
     state.show_loupe = options.show_loupe;
@@ -1479,6 +1481,29 @@ pub(crate) fn mode_icon(mode: Mode) -> char {
         Mode::Window => crate::icons::WINDOW,
         Mode::Screen => crate::icons::SCREEN,
         Mode::Freeform => crate::icons::FREEFORM,
+    }
+}
+
+/// Destroys the window unless the setup after it finished. A window whose later setup step
+/// failed would otherwise stay, unseen, for as long as the process runs.
+pub struct UnfinishedWindow(HWND);
+
+impl UnfinishedWindow {
+    pub fn new(hwnd: HWND) -> UnfinishedWindow {
+        UnfinishedWindow(hwnd)
+    }
+
+    /// The setup worked: the window stays, and whoever owns it now destroys it.
+    pub fn finished(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for UnfinishedWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
     }
 }
 

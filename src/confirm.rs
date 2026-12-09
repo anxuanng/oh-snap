@@ -144,8 +144,10 @@ pub fn ask(graphics: &Graphics, image: &Image, near: PixelRect, save_folder: &Pa
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
     }
+    let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target = create_target(graphics, hwnd, pixel_width, pixel_height, dpi_x as f32)?;
     let mut dialog = Dialog::new(graphics, target, image, height, scale)?;
+    unfinished.finished();
     dialog.save_folder = save_folder.to_path_buf();
     dialog.area = near;
     unsafe {
