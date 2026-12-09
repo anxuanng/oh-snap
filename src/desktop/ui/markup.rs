@@ -153,6 +153,10 @@ impl Session {
         }
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
     pub fn release(&mut self) {
         let Some(drag) = self.drag.take() else {
             return;
@@ -522,8 +526,16 @@ impl MarkupState {
         (point.0 - self.area.x, point.1 - self.area.y)
     }
 
+    /// Whether moving the pointer to here changes the picture: a shape is being dragged, or
+    /// another button of the bar is under the pointer. Any other move needs no new frame.
+    pub fn move_changes_view(&self, x: f32, y: f32, fonts: &Fonts) -> bool {
+        let bar = self.bar(fonts);
+        self.session.is_dragging() || bar.control_at(x, y) != bar.control_at(self.cursor.0, self.cursor.1)
+    }
+
     pub fn mouse_moved(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
+
         self.session.pointer_moved(self.to_image(self.cursor));
     }
 
@@ -937,7 +949,20 @@ mod tests {
     /// Prints what one frame of draw mode costs on a 2560 x 1664 screen:
     /// `cargo test --release -- --ignored --nocapture measures_one_draw_frame`.
     #[test]
-    #[ignore]
+    fn a_plain_pointer_move_needs_no_new_frame() {
+        let fonts = Fonts::load();
+        let mut state = state();
+        state.mouse_moved(100.0, 120.0);
+        assert!(!state.move_changes_view(140.0, 160.0, &fonts));
+        let button = state.bar(&fonts).buttons[0].rect;
+        assert!(state.move_changes_view(button.x + 4.0, button.y + 4.0, &fonts));
+        state.mouse_pressed(&fonts);
+        assert!(state.move_changes_view(140.0, 160.0, &fonts));
+    }
+
+    #[test]
+    #[ignore
+]
     fn measures_one_draw_frame() {
         let fonts = Fonts::load();
         let screen = testing::sample_image(2560, 1664);

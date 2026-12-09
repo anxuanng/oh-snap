@@ -62,7 +62,8 @@ pub enum SetUp {
 
 /// A recording in progress.
 pub trait Recording: Send {
-    fn pause(&mut self, paused: bool);
+    /// An error means the state did not change: still recording, or still paused.
+    fn pause(&mut self, paused: bool) -> Result<(), String>;
     /// Ends the recording and returns the finished file.
     fn stop(self: Box<Self>) -> Result<PathBuf, String>;
 }

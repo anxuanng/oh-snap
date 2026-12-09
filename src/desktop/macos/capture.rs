@@ -85,6 +85,7 @@ pub fn capture_screens() -> Result<Vec<Screen>, String> {
     let pending: Vec<Pending> = displays.iter().map(|display| request_capture(display)).collect();
     let scales: Vec<f64> = pending.iter().map(|pending| pending.scale).collect();
     let desktop_scale = pure::desktop_scale(&scales);
+    *LAST_DESKTOP_SCALE.lock().unwrap() = Some((std::time::Instant::now(), desktop_scale));
     let mut screens = Vec::new();
     for pending in pending {
         let picture = pending
@@ -136,7 +137,18 @@ fn window_info(entry: &NSDictionary<NSString, AnyObject>, own_process: f64, desk
 }
 
 /// The largest backing scale among the attached displays, the same one `capture_screens` uses.
+/// The scale the last capture found, and when. A snip lists the windows right after it
+/// captures the screens, and asking the system for the displays again costs a second query.
+static LAST_DESKTOP_SCALE: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
+/// Past this age the displays may have changed, so the scale is asked for again.
+const SCALE_STAYS_FRESH: std::time::Duration = std::time::Duration::from_secs(2);
+
 fn current_desktop_scale() -> f64 {
+    if let Some((found, scale)) = *LAST_DESKTOP_SCALE.lock().unwrap() {
+        if found.elapsed() < SCALE_STAYS_FRESH {
+            return scale;
+        }
+    }
     let Ok(content) = sck::shareable_content() else {
         return 1.0;
     };

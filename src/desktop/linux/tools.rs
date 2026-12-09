@@ -79,12 +79,12 @@ fn signal(child: &Child, signal: i32) {
 
 impl Recording for ProcessRecording {
     /// ffmpeg keeps its clock while stopped, so the paused time shows as a frozen frame.
-    fn pause(&mut self, paused: bool) {
-        if paused == self.paused {
-            return;
+    fn pause(&mut self, paused: bool) -> Result<(), String> {
+        if paused != self.paused {
+            signal(&self.child, if paused { libc::SIGSTOP } else { libc::SIGCONT });
+            self.paused = paused;
         }
-        signal(&self.child, if paused { libc::SIGSTOP } else { libc::SIGCONT });
-        self.paused = paused;
+        Ok(())
     }
 
     fn stop(mut self: Box<Self>) -> Result<PathBuf, String> {

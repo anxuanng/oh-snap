@@ -164,6 +164,14 @@ impl MacRecording {
         }
     }
 
+    /// Forgets the newest piece: its file never finished, and one broken piece would spoil the
+    /// join of the good ones.
+    fn drop_last_piece(&mut self) {
+        if let Some(piece) = self.pieces.pop() {
+            let _ = std::fs::remove_file(piece);
+        }
+    }
+
     /// Puts the pieces into the final file and removes them.
     fn assemble(&self) -> Result<(), String> {
         let _ = std::fs::remove_file(&self.final_path);
@@ -179,24 +187,31 @@ impl MacRecording {
 }
 
 impl Recording for MacRecording {
-    fn pause(&mut self, paused: bool) {
-        let result = if paused {
-            self.end_piece()
-        } else if self.active.is_none() {
-            self.begin_piece()
-        } else {
-            Ok(())
-        };
-        if let Err(error) = result {
-            crate::log::write(&format!("pause: {error}"));
+    fn pause(&mut self, paused: bool) -> Result<(), String> {
+        if !paused {
+            return if self.active.is_none() { self.begin_piece() } else { Ok(()) };
         }
+        let ended = self.end_piece();
+        if ended.is_err() {
+            self.drop_last_piece();
+        }
+        // The piece is closed either way, so the recording is paused even when its file was lost.
+        ended.or_else(|error| {
+            crate::log::write(&format!("pause: {error}"));
+            Ok(())
+        })
     }
 
     fn stop(mut self: Box<Self>) -> Result<PathBuf, String> {
         let ended = self.end_piece();
+        if ended.is_err() {
+            self.drop_last_piece();
+        }
         let stopped = wait_for_completion(|handler| unsafe { self.stream.stopCaptureWithCompletionHandler(Some(handler)) });
-        ended?;
-        stopped?;
+        for error in [&ended, &stopped].into_iter().filter_map(|result| result.as_ref().err()) {
+            crate::log::write(&format!("stop: {error}"));
+        }
+        pure::stop_outcome(self.pieces.len(), ended, stopped)?;
         self.assemble()?;
         Ok(self.final_path.clone())
     }
