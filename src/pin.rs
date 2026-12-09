@@ -70,8 +70,10 @@ pub fn open(graphics: &Graphics, image: Image, area: PixelRect) -> Result<()> {
             None,
         )?
     };
+    let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target = create_target(graphics, hwnd, width, height)?;
     let bitmap = create_bitmap(&target, &image)?;
+    unfinished.finished();
     let pin = Box::new(Pin {
         graphics,
         image,

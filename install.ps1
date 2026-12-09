@@ -11,7 +11,7 @@ Write-Host 'Downloading the latest oh-snap...'
 Invoke-WebRequest "$latest/oh-snap.exe" -OutFile $download -UseBasicParsing
 
 $checksums = [Text.Encoding]::UTF8.GetString((Invoke-WebRequest "$latest/SHA256SUMS.txt" -UseBasicParsing).Content)
-$expected = ($checksums -split "`n" | Where-Object { $_ -match 'oh-snap\.exe' }) -replace '\s.*$', ''
+$expected = ($checksums -split "`n" | Where-Object { $_ -match '^[0-9a-fA-F]{64}\s+\*?oh-snap\.exe\s*$' }) -replace '\s.*$', ''
 $actual = (Get-FileHash $download -Algorithm SHA256).Hash
 if (-not $expected -or $expected -ne $actual) {
     Remove-Item $download

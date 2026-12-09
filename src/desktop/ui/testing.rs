@@ -61,6 +61,8 @@ pub fn write_preview(name: &str, pixmap: &Pixmap) {
 }
 
 /// Remembers what the app asked of the OS, and does nothing real.
+// Only the Windows build of the shared UI stands on it; elsewhere the real platform is used.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Default)]
 pub struct FakePlatform {
     pub copied_images: Mutex<Vec<(u32, u32)>>,

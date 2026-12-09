@@ -66,6 +66,63 @@ pub fn display_for_area(area: PointRect, displays: &[PointRect]) -> Option<usize
     best.map(|(index, _)| index)
 }
 
+/// One display: where it lies in points, and how many pixels one of its points has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Display {
+    pub rect: PointRect,
+    pub scale: f64,
+}
+
+fn display_rects(displays: &[Display]) -> Vec<PointRect> {
+    displays.iter().map(|display| display.rect).collect()
+}
+
+fn scales_of(displays: &[Display]) -> Vec<f64> {
+    displays.iter().map(|display| display.scale).collect()
+}
+
+/// A rectangle in points as it lies in the shared pixel space. A display starts at its
+/// corner times the largest scale, but its picture has its own scale, so a rectangle on a
+/// display with a smaller scale is measured from that display's corner at that scale.
+pub fn points_to_desktop_pixels(rect: PointRect, displays: &[Display]) -> PixelRect {
+    let desktop = desktop_scale(&scales_of(displays));
+    let Some(index) = display_for_area(rect, &display_rects(displays)) else {
+        return points_to_pixels(rect, desktop);
+    };
+    let display = displays[index];
+    PixelRect {
+        x: (display.rect.x * desktop + (rect.x - display.rect.x) * display.scale).round() as i32,
+        y: (display.rect.y * desktop + (rect.y - display.rect.y) * display.scale).round() as i32,
+        width: (rect.width * display.scale).round().max(0.0) as u32,
+        height: (rect.height * display.scale).round().max(0.0) as u32,
+    }
+}
+
+/// The inverse of `points_to_desktop_pixels`: an area of the shared pixel space in points.
+pub fn desktop_pixels_to_points(area: (i32, i32, u32, u32), displays: &[Display]) -> PointRect {
+    let desktop = desktop_scale(&scales_of(displays));
+    let area_pixels = PointRect { x: f64::from(area.0), y: f64::from(area.1), width: f64::from(area.2), height: f64::from(area.3) };
+    let pictures: Vec<PointRect> = displays
+        .iter()
+        .map(|display| PointRect {
+            x: display.rect.x * desktop,
+            y: display.rect.y * desktop,
+            width: display.rect.width * display.scale,
+            height: display.rect.height * display.scale,
+        })
+        .collect();
+    let Some(index) = display_for_area(area_pixels, &pictures) else {
+        return pixels_to_points(area, desktop);
+    };
+    let display = displays[index];
+    PointRect {
+        x: display.rect.x + (area_pixels.x - pictures[index].x) / display.scale,
+        y: display.rect.y + (area_pixels.y - pictures[index].y) / display.scale,
+        width: area_pixels.width / display.scale,
+        height: area_pixels.height / display.scale,
+    }
+}
+
 /// The Apple team that signed a bundle, from what `codesign -dv` prints. An ad hoc signature
 /// ("TeamIdentifier=not set") has none.
 pub fn team_identifier(codesign_details: &str) -> Option<String> {
@@ -252,7 +309,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_stop_keeps_the_pieces_that_finished() {
+    fn a_rectangle_on_a_display_with_a_smaller_scale_keeps_its_place() {
+        let laptop = Display { rect: PointRect { x: 0.0, y: 0.0, width: 1470.0, height: 956.0 }, scale: 2.0 };
+        let external = Display { rect: PointRect { x: 1470.0, y: 0.0, width: 1920.0, height: 1080.0 }, scale: 1.0 };
+        let displays = [laptop, external];
+        // The external picture starts at 1470 points times 2 and is 1920 pixels wide.
+        let window = PointRect { x: 1570.0, y: 50.0, width: 800.0, height: 600.0 };
+        let pixels = points_to_desktop_pixels(window, &displays);
+        assert_eq!(pixels, PixelRect { x: 2940 + 100, y: 50, width: 800, height: 600 });
+        assert_eq!(desktop_pixels_to_points((pixels.x, pixels.y, pixels.width, pixels.height), &displays), window);
+        // On the display with the largest scale nothing changes.
+        let on_laptop = PointRect { x: 100.0, y: 80.0, width: 300.0, height: 200.0 };
+        assert_eq!(points_to_desktop_pixels(on_laptop, &displays), points_to_pixels(on_laptop, 2.0));
+        assert_eq!(desktop_pixels_to_points((200, 160, 600, 400), &displays), on_laptop);
+        // One display behaves as before.
+        assert_eq!(points_to_desktop_pixels(on_laptop, &[laptop]), points_to_pixels(on_laptop, 2.0));
+        assert_eq!(desktop_pixels_to_points((200, 160, 600, 400), &[laptop]), pixels_to_points((200, 160, 600, 400), 2.0));
+    }
+
+    #[test]
+    fn a_stop_keeps_the_pieces_that_finished
+() {
         let failed = || Err::<(), String>("the recording file did not finish".into());
         assert_eq!(stop_outcome(2, failed(), Ok(())), Ok(()));
         assert_eq!(stop_outcome(1, Ok(()), failed()), Ok(()));

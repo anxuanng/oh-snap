@@ -309,7 +309,9 @@ fn run_window(graphics: &Graphics, screenshot: &Screenshot, area: PixelRect, hel
 
     let mut message = MSG::default();
     while matches!(window.ending, Ending::Open) {
-        if unsafe { GetMessageW(&mut message, None, 0, 0) }.0 <= 0 {
+        let got_message = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if got_message.0 <= 0 {
+            crate::overlay::pass_quit_on(got_message.0, &message);
             break;
         }
         unsafe {

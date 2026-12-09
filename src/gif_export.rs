@@ -25,10 +25,13 @@ type ExportResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn export(recording: &Path) -> std::result::Result<PathBuf, String> {
     let gif_path = recording.with_extension("gif");
     crate::recorder::start_media_foundation().map_err(|error| error.message())?;
-    match convert(recording, &gif_path) {
+    // Written under another name first: a failed export must not cost the GIF already there.
+    let unfinished = recording.with_extension("gif.part");
+    let written = convert(recording, &unfinished).and_then(|()| Ok(std::fs::rename(&unfinished, &gif_path)?));
+    match written {
         Ok(()) => Ok(gif_path),
         Err(error) => {
-            let _ = std::fs::remove_file(&gif_path);
+            let _ = std::fs::remove_file(&unfinished);
             Err(error.to_string())
         }
     }

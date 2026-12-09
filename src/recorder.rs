@@ -225,8 +225,13 @@ fn record_started(area: PixelRect, options: RecordOptions, path: &Path, controls
         // Two frames must not share a time, or the encoder drops the second.
         let ticks = last_frame_ticks.map_or(ticks, |last: i64| ticks.max(last + 1));
         last_frame_ticks = Some(ticks);
-        let sample = bytes_sample(canvas.pixels(), ticks, duration_ticks(frame_time))?;
-        unsafe { writer.WriteSample(video_stream, &sample)? };
+        let written = bytes_sample(canvas.pixels(), ticks, duration_ticks(frame_time)).and_then(|sample| unsafe { writer.WriteSample(video_stream, &sample) });
+        if let Err(error) = written {
+            // Leave the loop instead of the function: the file only plays once it is finalized,
+            // and what was recorded up to here is worth keeping.
+            crate::log::write(&format!("recording ended early: {}", error.message()));
+            break;
+        }
         if let Some(sound) = sound.as_mut() {
             if let Err(error) = sound.drain(&writer, timeline, SOUND_HELD_BACK) {
                 crate::log::write(&format!("sound stopped: {}", error.message()));

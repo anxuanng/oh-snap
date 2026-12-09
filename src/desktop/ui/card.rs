@@ -170,7 +170,7 @@ mod tests {
 
     fn snip_model() -> CardModel {
         CardModel {
-            headline: "copied · saved".into(),
+            headline: "copied and saved".into(),
             detail: "800 × 600".into(),
             thumbnail: Some(testing::sample_thumbnail()),
             swatch: None,

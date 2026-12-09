@@ -85,7 +85,8 @@ pub fn capture_screens() -> Result<Vec<Screen>, String> {
     let pending: Vec<Pending> = displays.iter().map(|display| request_capture(display)).collect();
     let scales: Vec<f64> = pending.iter().map(|pending| pending.scale).collect();
     let desktop_scale = pure::desktop_scale(&scales);
-    *LAST_DESKTOP_SCALE.lock().unwrap() = Some((std::time::Instant::now(), desktop_scale));
+    let layout: Vec<pure::Display> = pending.iter().map(|pending| pure::Display { rect: pending.rect, scale: pending.scale }).collect();
+    *LAST_DISPLAYS.lock().unwrap() = Some((std::time::Instant::now(), layout));
     let mut screens = Vec::new();
     for pending in pending {
         let picture = pending
@@ -110,7 +111,7 @@ fn dictionary_number(dictionary: &NSDictionary<NSString, AnyObject>, key: &str) 
     Some(number.doubleValue())
 }
 
-fn window_info(entry: &NSDictionary<NSString, AnyObject>, own_process: f64, desktop_scale: f64) -> Option<WindowInfo> {
+fn window_info(entry: &NSDictionary<NSString, AnyObject>, own_process: f64, displays: &[pure::Display]) -> Option<WindowInfo> {
     if dictionary_number(entry, "kCGWindowLayer")? != 0.0 {
         return None;
     }
@@ -129,31 +130,30 @@ fn window_info(entry: &NSDictionary<NSString, AnyObject>, own_process: f64, desk
         width: dictionary_number(bounds, "Width")?,
         height: dictionary_number(bounds, "Height")?,
     };
-    let pixels = pure::points_to_pixels(rect, desktop_scale);
+    let pixels = pure::points_to_desktop_pixels(rect, displays);
     if pixels.width < 2 || pixels.height < 2 {
         return None;
     }
     Some(WindowInfo { x: pixels.x, y: pixels.y, width: pixels.width, height: pixels.height })
 }
 
-/// The largest backing scale among the attached displays, the same one `capture_screens` uses.
-/// The scale the last capture found, and when. A snip lists the windows right after it
+/// The displays the last capture found, and when. A snip lists the windows right after it
 /// captures the screens, and asking the system for the displays again costs a second query.
-static LAST_DESKTOP_SCALE: std::sync::Mutex<Option<(std::time::Instant, f64)>> = std::sync::Mutex::new(None);
-/// Past this age the displays may have changed, so the scale is asked for again.
-const SCALE_STAYS_FRESH: std::time::Duration = std::time::Duration::from_secs(2);
+static LAST_DISPLAYS: std::sync::Mutex<Option<(std::time::Instant, Vec<pure::Display>)>> = std::sync::Mutex::new(None);
+/// Past this age the displays may have changed, so they are asked for again.
+const DISPLAYS_STAY_FRESH: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn current_desktop_scale() -> f64 {
-    if let Some((found, scale)) = *LAST_DESKTOP_SCALE.lock().unwrap() {
-        if found.elapsed() < SCALE_STAYS_FRESH {
-            return scale;
+/// The attached displays, the same ones `capture_screens` places its pictures by.
+fn current_displays() -> Vec<pure::Display> {
+    if let Some((found, displays)) = LAST_DISPLAYS.lock().unwrap().as_ref() {
+        if found.elapsed() < DISPLAYS_STAY_FRESH {
+            return displays.clone();
         }
     }
     let Ok(content) = sck::shareable_content() else {
-        return 1.0;
+        return Vec::new();
     };
-    let scales: Vec<f64> = sck::displays_of(&content).iter().map(|display| sck::pixel_scale(display)).collect();
-    pure::desktop_scale(&scales)
+    sck::displays_of(&content).iter().map(|display| pure::Display { rect: sck::display_rect(display), scale: sck::pixel_scale(display) }).collect()
 }
 
 pub fn windows_on_screen() -> Vec<WindowInfo> {
@@ -165,6 +165,6 @@ pub fn windows_on_screen() -> Vec<WindowInfo> {
     let list: Retained<NSArray<NSDictionary<NSString, AnyObject>>> =
         unsafe { Retained::from_raw(objc2_core_foundation::CFRetained::into_raw(list).as_ptr().cast()) }.expect("non-null list");
     let own_process = f64::from(std::process::id());
-    let desktop_scale = current_desktop_scale();
-    list.iter().filter_map(|entry| window_info(&entry, own_process, desktop_scale)).collect()
+    let displays = current_displays();
+    list.iter().filter_map(|entry| window_info(&entry, own_process, &displays)).collect()
 }
