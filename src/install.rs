@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WIN32_ERROR, WPARAM};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, WIN32_ERROR, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
@@ -240,7 +240,7 @@ const ENVIRONMENT_KEY: &str = "Environment";
 /// Puts the install folder on the user's PATH, so `oh-snap` works in new terminals.
 fn add_to_user_path(folder: &Path) -> InstallResult {
     let folder_text = folder.display().to_string();
-    let current = read_user_path();
+    let (current, value_type) = read_user_path()?;
     let already_there = current.split(';').any(|entry| entry.eq_ignore_ascii_case(&folder_text));
     if already_there {
         return Ok(());
@@ -250,28 +250,40 @@ fn add_to_user_path(folder: &Path) -> InstallResult {
     } else {
         format!("{};{folder_text}", current.trim_end_matches(';'))
     };
-    write_user_path(&updated)
+    write_user_path(&updated, value_type)
 }
 
 fn remove_from_user_path(folder: &Path) -> InstallResult {
     let folder_text = folder.display().to_string();
-    let current = read_user_path();
+    let (current, value_type) = read_user_path()?;
     let kept: Vec<&str> = current
         .split(';')
         .filter(|entry| !entry.is_empty() && !entry.eq_ignore_ascii_case(&folder_text))
         .collect();
-    write_user_path(&kept.join(";"))
+    write_user_path(&kept.join(";"), value_type)
 }
 
-fn read_user_path() -> String {
+/// What a failed read of the user's PATH means. Only a value that is not there is an empty
+/// PATH; any other failure must stop the change, because the write that follows would
+/// replace a PATH that could not be read with the oh-snap entry alone.
+fn empty_path_or_failure(status: WIN32_ERROR) -> Result<(String, REG_VALUE_TYPE), Box<dyn std::error::Error>> {
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok((String::new(), REG_EXPAND_SZ));
+    }
+    Err(format!("cannot read the user's PATH (error {}); it was left as it is", status.0).into())
+}
+
+/// The user's PATH and the registry type it is stored as, so the write keeps that type.
+fn read_user_path() -> Result<(String, REG_VALUE_TYPE), Box<dyn std::error::Error>> {
     let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
     let mut size = 0u32;
     let subkey = HSTRING::from(ENVIRONMENT_KEY);
     let name = HSTRING::from("Path");
     let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, &subkey, &name, flags, None, None, Some(&mut size)) };
-    if status != ERROR_SUCCESS || size == 0 {
-        return String::new();
+    if status != ERROR_SUCCESS {
+        return empty_path_or_failure(status);
     }
+    let mut value_type = REG_EXPAND_SZ;
     let mut buffer = vec![0u16; size as usize / 2 + 1];
     let status = unsafe {
         RegGetValueW(
@@ -279,22 +291,22 @@ fn read_user_path() -> String {
             &subkey,
             &name,
             flags,
-            None,
+            Some(&mut value_type),
             Some(buffer.as_mut_ptr() as *mut _),
             Some(&mut size),
         )
     };
     if status != ERROR_SUCCESS {
-        return String::new();
+        return empty_path_or_failure(status);
     }
     let length = buffer.iter().position(|&unit| unit == 0).unwrap_or(buffer.len());
-    String::from_utf16_lossy(&buffer[..length])
+    Ok((String::from_utf16_lossy(&buffer[..length]), value_type))
 }
 
-fn write_user_path(value: &str) -> InstallResult {
+fn write_user_path(value: &str, value_type: REG_VALUE_TYPE) -> InstallResult {
     let utf16: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = unsafe { std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2) };
-    set_value(ENVIRONMENT_KEY, "Path", REG_EXPAND_SZ, bytes)?;
+    set_value(ENVIRONMENT_KEY, "Path", value_type, bytes)?;
     // Explorer re-reads the environment on this broadcast, so new terminals see the change.
     let mut result = 0usize;
     unsafe {
@@ -323,5 +335,17 @@ pub fn set_start_at_sign_in(enabled: bool) {
     let command = format!("\"{}\" daemon", exe.display());
     if let Err(error) = set_string(RUN_KEY, "oh-snap", &command) {
         crate::log::write(&format!("could not set the sign-in entry: {error}"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    #[test]
+    fn only_a_missing_path_value_reads_as_empty() {
+        assert!(matches!(empty_path_or_failure(ERROR_FILE_NOT_FOUND), Ok((text, _)) if text.is_empty()));
+        assert!(empty_path_or_failure(ERROR_ACCESS_DENIED).is_err());
     }
 }
