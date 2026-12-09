@@ -87,7 +87,7 @@ pub fn capture_screens() -> Result<Vec<Screen>, String> {
     for (cookie, &(x, y, width, height)) in requests.into_iter().zip(&areas) {
         let mut bgra = cookie.reply().map_err(display_error)?.data;
         numbers::make_opaque(&mut bgra);
-        screens.push(Screen { x, y, scale, image: Image { width, height, bgra } });
+        screens.push(Screen { x, y, scale, top_inset: 0, image: Image { width, height, bgra } });
     }
     Ok(screens)
 }

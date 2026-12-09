@@ -145,6 +145,17 @@ impl Toolbar {
         }
     }
 
+    /// The same bar `offset` pixels lower, to clear a camera notch.
+    pub fn moved_down(mut self, offset: f32) -> Toolbar {
+        self.bar.y += offset;
+        self.spark_center.1 += offset;
+        self.close.y += offset;
+        for button in &mut self.buttons {
+            button.rect.y += offset;
+        }
+        self
+    }
+
     pub fn item_at(&self, x: f32, y: f32) -> Option<ToolbarItem> {
         self.buttons.iter().find(|button| button.rect.contains(x, y)).map(|button| button.item)
     }
@@ -232,7 +243,7 @@ impl OverlayState {
     fn toolbar(&self, fonts: &Fonts) -> (Toolbar, usize) {
         let index = self.screen_at(self.cursor);
         let screen = &self.screens[index];
-        (Toolbar::layout(fonts, self.options.extra_tools, screen.image.width as f32, screen.scale), index)
+        (Toolbar::layout(fonts, self.options.extra_tools, screen.image.width as f32, screen.scale).moved_down(screen.top_inset as f32), index)
     }
 
     /// The window or screen the click would take, in global pixels.
@@ -438,7 +449,7 @@ impl OverlayState {
             canvas::line(pixmap, (cursor_x + 0.5, 0.0), (cursor_x + 0.5, height), theme::crosshair(), 1.0);
         }
         if cursor_here {
-            let toolbar = Toolbar::layout(fonts, self.options.extra_tools, width, scale);
+            let toolbar = Toolbar::layout(fonts, self.options.extra_tools, width, scale).moved_down(self.screens[index].top_inset as f32);
             self.draw_toolbar(pixmap, fonts, &toolbar, (cursor_x, cursor_y));
             if self.tool == Tool::Color {
                 self.draw_loupe(pixmap, fonts, scale);
@@ -749,7 +760,7 @@ mod tests {
     #[ignore]
     fn measures_one_drag_frame() {
         let fonts = Fonts::load();
-        let screen = Screen { x: 0, y: 0, scale: 2.0, image: testing::sample_image(2560, 1664) };
+        let screen = Screen { x: 0, y: 0, scale: 2.0, top_inset: 0, image: testing::sample_image(2560, 1664) };
         let mut state = OverlayState::new(vec![screen], Vec::new(), options(), Mode::Region, Tool::Snip);
         state.mouse_moved(400, 300);
         state.mouse_pressed(&fonts);
@@ -769,7 +780,7 @@ mod tests {
     fn renders_the_overlay_states_to_png() {
         let fonts = Fonts::load();
         let wide = || {
-            let screen = Screen { x: 0, y: 0, scale: 1.0, image: testing::sample_image(1280, 720) };
+            let screen = Screen { x: 0, y: 0, scale: 1.0, top_inset: 0, image: testing::sample_image(1280, 720) };
             OverlayState::new(vec![screen], testing::sample_windows(), options(), Mode::Region, Tool::Snip)
         };
         let mut pixmap = Pixmap::new(1280, 720).unwrap();

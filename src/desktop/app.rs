@@ -402,6 +402,8 @@ impl App {
         match event_loop.create_window(attributes) {
             Ok(window) => {
                 window.set_cursor(CursorIcon::Crosshair);
+                #[cfg(target_os = "macos")]
+                crate::desktop::macos::cover_menu_bar(&window);
                 if let Some(id) = self.make_window(event_loop, window, Kind::Overlay(index)) {
                     if let Some(managed) = self.windows.get(&id) {
                         managed.window.focus_window();

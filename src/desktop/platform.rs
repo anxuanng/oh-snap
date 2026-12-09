@@ -12,6 +12,8 @@ pub struct Screen {
     pub y: i32,
     /// Physical pixels per logical point (2.0 on Retina).
     pub scale: f32,
+    /// Pixels at the top that the hardware hides: the camera notch of a MacBook. 0 elsewhere.
+    pub top_inset: u32,
     /// BGRA, opaque, like every other `Image`.
     pub image: Image,
 }
