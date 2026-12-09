@@ -29,6 +29,29 @@ pub struct BarLayout {
     pub stop: Rect,
 }
 
+/// Where the bar's top-left corner goes for a recording of `area`; both rectangles are x, y,
+/// width, height in desktop pixels. Under the area, above it when there is no room below,
+/// and on its bottom edge when the area fills the monitor. Always inside `monitor`: a bar
+/// off the screen leaves no stop button to press.
+pub fn bar_origin(area: (i32, i32, u32, u32), bar: (u32, u32), monitor: (i32, i32, u32, u32), margin: f64) -> (f64, f64) {
+    let (bar_width, bar_height) = (f64::from(bar.0), f64::from(bar.1));
+    let (monitor_left, monitor_top) = (f64::from(monitor.0), f64::from(monitor.1));
+    let monitor_right = monitor_left + f64::from(monitor.2);
+    let monitor_bottom = monitor_top + f64::from(monitor.3);
+    let centred = f64::from(area.0) + (f64::from(area.2) - bar_width) / 2.0;
+    let left = centred.min(monitor_right - bar_width - margin).max(monitor_left + margin);
+    let below = f64::from(area.1) + f64::from(area.3) + margin;
+    let above = f64::from(area.1) - margin - bar_height;
+    let top = if below + bar_height <= monitor_bottom {
+        below
+    } else if above >= monitor_top {
+        above
+    } else {
+        monitor_bottom - bar_height - margin
+    };
+    (left, top)
+}
+
 /// "01:07" for 67 seconds.
 pub fn format_time(milliseconds: u64) -> String {
     let seconds = milliseconds / 1000;
@@ -116,5 +139,21 @@ mod tests {
         let mut pixmap = Pixmap::new(layout.width, layout.height).unwrap();
         render(&BarModel { elapsed_milliseconds: 83_000, paused: false }, &layout, None, &fonts, &mut pixmap);
         testing::write_preview("recording-bar", &pixmap);
+    }
+    #[test]
+    fn the_bar_stays_on_the_monitor_of_the_recorded_area() {
+        let monitor = (0, 0, 1920, 1080);
+        let bar = (200, 40);
+        // Room below: under the area, centred on it.
+        assert_eq!(bar_origin((100, 100, 600, 400), bar, monitor, 16.0), (300.0, 516.0));
+        // The area touches the bottom: above it.
+        assert_eq!(bar_origin((100, 600, 600, 480), bar, monitor, 16.0), (300.0, 544.0));
+        // The whole screen: on its bottom edge, not under it.
+        assert_eq!(bar_origin(monitor, bar, monitor, 16.0), (860.0, 1024.0));
+        // A narrow area at the left edge: not past the edge.
+        assert_eq!(bar_origin((0, 100, 50, 50), bar, monitor, 16.0).0, 16.0);
+        // A monitor left of the main one has negative positions; the bar stays on it.
+        let left_monitor = (-1920, 0, 1920, 1080);
+        assert_eq!(bar_origin((-1800, 100, 600, 400), bar, left_monitor, 16.0), (-1600.0, 516.0));
     }
 }

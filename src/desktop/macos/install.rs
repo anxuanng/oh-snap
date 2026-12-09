@@ -195,10 +195,20 @@ fn swap_in(archive: &[u8], installed: &Path, staging: &Path) -> Result<(), Strin
     Ok(())
 }
 
+/// Starts `/usr/bin/open` and collects it when it ends. A child that is never waited for
+/// stays in the process table for as long as the tray process runs.
+fn launch_open(arguments: &[&std::ffi::OsStr]) {
+    if let Ok(mut child) = Command::new("/usr/bin/open").args(arguments).spawn() {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 pub fn open(path: &Path) {
-    let _ = Command::new("/usr/bin/open").arg(path).spawn();
+    launch_open(&[path.as_os_str()]);
 }
 
 pub fn reveal(path: &Path) {
-    let _ = Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
+    launch_open(&[std::ffi::OsStr::new("-R"), path.as_os_str()]);
 }
