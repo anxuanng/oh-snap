@@ -145,6 +145,17 @@ impl Toolbar {
         }
     }
 
+    /// The same bar `offset` pixels lower, to clear a camera notch.
+    pub fn moved_down(mut self, offset: f32) -> Toolbar {
+        self.bar.y += offset;
+        self.spark_center.1 += offset;
+        self.close.y += offset;
+        for button in &mut self.buttons {
+            button.rect.y += offset;
+        }
+        self
+    }
+
     pub fn item_at(&self, x: f32, y: f32) -> Option<ToolbarItem> {
         self.buttons.iter().find(|button| button.rect.contains(x, y)).map(|button| button.item)
     }
@@ -168,6 +179,9 @@ struct Drag {
 pub struct OverlayState {
     screens: Vec<Screen>,
     frames: Vec<Pixmap>,
+    /// Each frame under the shade, made the first time it is drawn: blending the shade over
+    /// a whole screen on every mouse move was most of a frame's cost.
+    shaded: Vec<std::cell::OnceCell<Pixmap>>,
     windows: Vec<WindowInfo>,
     options: OverlayOptions,
     pub mode: Mode,
@@ -181,12 +195,13 @@ pub struct OverlayState {
 
 impl OverlayState {
     pub fn new(screens: Vec<Screen>, windows: Vec<WindowInfo>, options: OverlayOptions, mode: Mode, tool: Tool) -> OverlayState {
-        let frames = screens
+        let frames: Vec<Pixmap> = screens
             .iter()
             .map(|screen| canvas::pixmap_from_image(&screen.image).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 pixmap")))
             .collect();
+        let shaded = frames.iter().map(|_| std::cell::OnceCell::new()).collect();
         let first = screens.first().map_or((0, 0), |screen| (screen.x + screen.image.width as i32 / 2, screen.y + screen.image.height as i32 / 2));
-        OverlayState { screens, frames, windows, options, mode, tool, cursor: first, drag: None, outline: Vec::new(), armed: false, outcome: None }
+        OverlayState { screens, frames, shaded, windows, options, mode, tool, cursor: first, drag: None, outline: Vec::new(), armed: false, outcome: None }
     }
 
     pub fn screens(&self) -> &[Screen] {
@@ -228,7 +243,7 @@ impl OverlayState {
     fn toolbar(&self, fonts: &Fonts) -> (Toolbar, usize) {
         let index = self.screen_at(self.cursor);
         let screen = &self.screens[index];
-        (Toolbar::layout(fonts, self.options.extra_tools, screen.image.width as f32, screen.scale), index)
+        (Toolbar::layout(fonts, self.options.extra_tools, screen.image.width as f32, screen.scale).moved_down(screen.top_inset as f32), index)
     }
 
     /// The window or screen the click would take, in global pixels.
@@ -409,7 +424,6 @@ impl OverlayState {
 
     /// Draws screen `index` into `pixmap`, which is that screen's size.
     pub fn render(&self, index: usize, fonts: &Fonts, pixmap: &mut Pixmap) {
-        canvas::draw_fitted(pixmap, &self.frames[index]);
         let scale = self.screens[index].scale;
         let (width, height) = (pixmap.width() as f32, pixmap.height() as f32);
         let cursor_here = self.screen_at(self.cursor) == index;
@@ -420,9 +434,7 @@ impl OverlayState {
         } else {
             self.drag_rect().or(if cursor_here { self.highlight() } else { None }).and_then(|area| intersect(area, self.screen_area(index)))
         };
-        if self.tool != Tool::Color {
-            self.draw_shade(pixmap, index, hole);
-        }
+        self.draw_background(pixmap, index, hole);
         if let Some(area) = hole {
             let local = Rect::new((area.0 - self.screens[index].x) as f32, (area.1 - self.screens[index].y) as f32, area.2 as f32, area.3 as f32);
             canvas::stroke_rounded(pixmap, local, 0.0, theme::accent(), 2.0 * scale);
@@ -437,7 +449,7 @@ impl OverlayState {
             canvas::line(pixmap, (cursor_x + 0.5, 0.0), (cursor_x + 0.5, height), theme::crosshair(), 1.0);
         }
         if cursor_here {
-            let toolbar = Toolbar::layout(fonts, self.options.extra_tools, width, scale);
+            let toolbar = Toolbar::layout(fonts, self.options.extra_tools, width, scale).moved_down(self.screens[index].top_inset as f32);
             self.draw_toolbar(pixmap, fonts, &toolbar, (cursor_x, cursor_y));
             if self.tool == Tool::Color {
                 self.draw_loupe(pixmap, fonts, scale);
@@ -445,6 +457,39 @@ impl OverlayState {
         }
     }
 
+    /// The frozen screen, shaded everywhere but the hole. The colour tool shows it unshaded.
+    fn draw_background(&self, pixmap: &mut Pixmap, index: usize, hole: Option<Area>) {
+        let frame = &self.frames[index];
+        if self.tool == Tool::Color {
+            return canvas::draw_fitted(pixmap, frame);
+        }
+        if pixmap.width() != frame.width() || pixmap.height() != frame.height() {
+            // A window the compositor sized differently from the screenshot: scale, then shade.
+            canvas::draw_fitted(pixmap, frame);
+            return self.draw_shade(pixmap, index, hole);
+        }
+        let shaded = self.shaded[index].get_or_init(|| {
+            let mut shaded = frame.clone();
+            let whole = Rect::new(0.0, 0.0, frame.width() as f32, frame.height() as f32);
+            canvas::fill_rect(&mut shaded, whole, theme::shade());
+            shaded
+        });
+        pixmap.data_mut().copy_from_slice(shaded.data());
+        let Some(area) = hole else {
+            return;
+        };
+        // `render` keeps the hole inside this screen, so these rows are inside the frame.
+        let left = (area.0 - self.screens[index].x) as usize;
+        let top = (area.1 - self.screens[index].y) as usize;
+        let (columns, rows) = (area.2 as usize, area.3 as usize);
+        let stride = frame.width() as usize * 4;
+        for row in top..top + rows {
+            let range = row * stride + left * 4..row * stride + (left + columns) * 4;
+            pixmap.data_mut()[range.clone()].copy_from_slice(&frame.data()[range]);
+        }
+    }
+
+    /// The shade as four strips around the hole, for a window that is not frame-sized.
     fn draw_shade(&self, pixmap: &mut Pixmap, index: usize, hole: Option<Area>) {
         let (width, height) = (pixmap.width() as f32, pixmap.height() as f32);
         let Some(area) = hole else {
@@ -686,10 +731,56 @@ mod tests {
     }
 
     #[test]
+    fn the_cached_shade_draws_the_same_pixels_as_the_strips() {
+        let fonts = Fonts::load();
+        let mut state = state(Mode::Region, Tool::Snip);
+        state.mouse_moved(100, 120);
+        state.mouse_pressed(&fonts);
+        state.mouse_moved(420, 380);
+        let hole = state.drag_rect();
+        assert!(hole.is_some());
+
+        let mut cached = Pixmap::new(800, 500).unwrap();
+        state.draw_background(&mut cached, 0, hole);
+        let mut strips = Pixmap::new(800, 500).unwrap();
+        canvas::draw_fitted(&mut strips, &state.frames[0]);
+        state.draw_shade(&mut strips, 0, hole);
+        assert!(cached.data() == strips.data());
+
+        // Twice, so the second call reads the kept copy.
+        state.draw_background(&mut cached, 0, None);
+        canvas::draw_fitted(&mut strips, &state.frames[0]);
+        state.draw_shade(&mut strips, 0, None);
+        assert!(cached.data() == strips.data());
+    }
+
+    /// Prints what one frame of a region drag costs on a 2560 × 1664 screen:
+    /// `cargo test --release -- --ignored --nocapture measures_one_drag_frame`.
+    #[test]
+    #[ignore]
+    fn measures_one_drag_frame() {
+        let fonts = Fonts::load();
+        let screen = Screen { x: 0, y: 0, scale: 2.0, top_inset: 0, image: testing::sample_image(2560, 1664) };
+        let mut state = OverlayState::new(vec![screen], Vec::new(), options(), Mode::Region, Tool::Snip);
+        state.mouse_moved(400, 300);
+        state.mouse_pressed(&fonts);
+        let mut pixmap = Pixmap::new(2560, 1664).unwrap();
+        let mut words = vec![0u32; 2560 * 1664];
+        let frames = 60;
+        let started = std::time::Instant::now();
+        for frame in 0..frames {
+            state.mouse_moved(900 + frame * 10, 700 + frame * 5);
+            state.render(0, &fonts, &mut pixmap);
+            canvas::write_argb_words(&pixmap, &mut words);
+        }
+        println!("one drag frame: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames));
+    }
+
+    #[test]
     fn renders_the_overlay_states_to_png() {
         let fonts = Fonts::load();
         let wide = || {
-            let screen = Screen { x: 0, y: 0, scale: 1.0, image: testing::sample_image(1280, 720) };
+            let screen = Screen { x: 0, y: 0, scale: 1.0, top_inset: 0, image: testing::sample_image(1280, 720) };
             OverlayState::new(vec![screen], testing::sample_windows(), options(), Mode::Region, Tool::Snip)
         };
         let mut pixmap = Pixmap::new(1280, 720).unwrap();

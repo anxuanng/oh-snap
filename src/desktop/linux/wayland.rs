@@ -29,7 +29,7 @@ pub fn capture_screens() -> Result<Vec<Screen>, String> {
     // The portal wrote this file for us; do not leave it in the user's Pictures folder.
     let _ = std::fs::remove_file(&path);
     let image: Image = loaded?;
-    Ok(vec![Screen { x: 0, y: 0, scale: 1.0, image }])
+    Ok(vec![Screen { x: 0, y: 0, scale: 1.0, top_inset: 0, image }])
 }
 
 /// Offers `bytes` as `mime` on the Wayland clipboard from a thread that serves until it is replaced.

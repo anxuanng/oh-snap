@@ -17,6 +17,9 @@ mod record;
 mod sck;
 mod tray;
 mod video;
+mod window;
+
+pub use window::cover_menu_bar;
 
 pub struct MacPlatform;
 

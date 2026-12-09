@@ -30,6 +30,7 @@ struct Pending {
     receiver: mpsc::Receiver<Result<Retained<CGImage>, String>>,
     rect: PointRect,
     scale: f64,
+    top_inset_points: f64,
 }
 
 /// Starts the capture of one display at its native pixel size.
@@ -54,7 +55,8 @@ fn request_capture(display: &SCDisplay) -> Pending {
     unsafe {
         SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(&filter, &configuration, Some(&handler));
     }
-    Pending { receiver, rect, scale }
+    let top_inset_points = super::window::top_inset_points(unsafe { display.displayID() });
+    Pending { receiver, rect, scale, top_inset_points }
 }
 
 /// Draws the picture into our own BGRA buffer, whatever layout the system gave it.
@@ -94,6 +96,7 @@ pub fn capture_screens() -> Result<Vec<Screen>, String> {
             x: position.x,
             y: position.y,
             scale: pending.scale as f32,
+            top_inset: (pending.top_inset_points * pending.scale).round() as u32,
             image: image_to_bgra(&picture)?,
         });
     }

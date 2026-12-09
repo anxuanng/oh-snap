@@ -59,11 +59,19 @@ mod network {
 
     const MAX_DOWNLOAD_BYTES: &str = "209715200";
 
+    /// macOS always has curl here. A full path means a `curl` earlier in PATH is never the
+    /// one that fetches an update.
+    #[cfg(target_os = "macos")]
+    const CURL: &str = "/usr/bin/curl";
+    #[cfg(not(target_os = "macos"))]
+    const CURL: &str = "curl";
+
     /// Runs the system `curl`, so TLS is the OS's own: macOS ships curl, and Linux desktops
-    /// nearly always have it. It needs no TLS stack in this binary.
+    /// nearly always have it. It needs no TLS stack in this binary. Redirects must stay on
+    /// https too, and the user's `~/.curlrc` is not read: it could turn certificate checks off.
     fn curl(arguments: &[&str]) -> Result<Vec<u8>, String> {
-        let output = Command::new("curl")
-            .args(["--silent", "--show-error", "--fail", "--proto", "=https", "--max-time", "120"])
+        let output = Command::new(CURL)
+            .args(["--disable", "--silent", "--show-error", "--fail", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "--max-time", "120"])
             .args(arguments)
             .output()
             .map_err(|error| format!("curl did not start: {error}"))?;

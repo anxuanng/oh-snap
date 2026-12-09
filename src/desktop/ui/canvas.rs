@@ -165,13 +165,12 @@ pub fn draw_thumbnail(destination: &mut Pixmap, source: &Pixmap, target: Rect) {
     destination.draw_pixmap(0, 0, source.as_ref(), &quality, transform, None);
 }
 
-/// The window buffer softbuffer wants: one 0x00RRGGBB word per pixel.
-pub fn to_argb_words(pixmap: &Pixmap) -> Vec<u32> {
-    pixmap
-        .data()
-        .chunks_exact(4)
-        .map(|pixel| (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]))
-        .collect()
+/// Fills the window buffer softbuffer hands out: one 0x00RRGGBB word per pixel. Writing
+/// straight into it saves a screen-sized allocation and copy on every frame.
+pub fn write_argb_words(pixmap: &Pixmap, words: &mut [u32]) {
+    for (word, pixel) in words.iter_mut().zip(pixmap.data().chunks_exact(4)) {
+        *word = (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]);
+    }
 }
 
 /// The part of `image` inside x, y, width, height (already inside the image).

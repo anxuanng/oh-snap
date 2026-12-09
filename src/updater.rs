@@ -22,6 +22,9 @@ use windows::core::{HSTRING, PCWSTR};
 const RELEASES: &str = "https://github.com/anxuanng/oh-snap/releases";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TRY_SECONDS: u64 = 10;
+/// The same cap as the macOS and Linux updater: a response is held in memory, so a server
+/// that never stops sending must not be able to fill it.
+const LARGEST_DOWNLOAD: usize = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Release {
@@ -59,12 +62,7 @@ fn tag_from_release_url(url: &str) -> Option<String> {
 /// Downloads the release's exe and returns it only when its SHA256 matches the release's list.
 pub fn download(release: &Release) -> Result<Vec<u8>, String> {
     let sums = String::from_utf8_lossy(&http_get(&release.sums_url)?).to_string();
-    let expected = sums
-        .lines()
-        .find(|line| line.trim_end().ends_with("oh-snap.exe"))
-        .and_then(|line| line.split_whitespace().next())
-        .ok_or("SHA256SUMS.txt has no line for oh-snap.exe")?
-        .to_ascii_lowercase();
+    let expected = checksum_for(&sums, "oh-snap.exe").ok_or("SHA256SUMS.txt has no line for oh-snap.exe")?;
     let exe = http_get(&release.exe_url)?;
     let actual = sha256_hex(&exe)?;
     if actual != expected {
@@ -74,6 +72,15 @@ pub fn download(release: &Release) -> Result<Vec<u8>, String> {
         return Err("the download is not a Windows program".into());
     }
     Ok(exe)
+}
+
+/// The checksum of `asset` in a `sha256sum`-style file: `<hex>  <name>` per line. The name
+/// must be the whole name: a line for `not-oh-snap.exe` is not the line for `oh-snap.exe`.
+fn checksum_for(sums: &str, asset: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, name) = line.split_once(char::is_whitespace)?;
+        (name.trim().trim_start_matches('*') == asset).then(|| hash.to_ascii_lowercase())
+    })
 }
 
 /// A new exe that has been written next to this one and has run.
@@ -258,6 +265,9 @@ unsafe fn read_response(request: *mut std::ffi::c_void) -> Result<(String, Vec<u
                 break;
             }
             let start = body.len();
+            if start + available as usize > LARGEST_DOWNLOAD {
+                return Err("the download is larger than any oh-snap release".into());
+            }
             body.resize(start + available as usize, 0);
             let mut read = 0u32;
             WinHttpReadData(request, body[start..].as_mut_ptr() as *mut _, available, &mut read)
@@ -369,6 +379,14 @@ mod tests {
         std::fs::write(&fake, b"MZ this is not a program").unwrap();
         assert!(reports_version(&fake, "9.9.9").is_err());
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_checksum_line_must_name_the_exe_exactly() {
+        let sums = format!("{}  not-oh-snap.exe\n{}  oh-snap.exe\n{} *oh-snap-macos.zip\n", "a".repeat(64), "B".repeat(64), "c".repeat(64));
+        assert_eq!(checksum_for(&sums, "oh-snap.exe"), Some("b".repeat(64)));
+        assert_eq!(checksum_for(&sums, "oh-snap-macos.zip"), Some("c".repeat(64)));
+        assert_eq!(checksum_for(&sums, "snap.exe"), None);
     }
 
     #[test]

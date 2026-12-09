@@ -66,6 +66,20 @@ pub fn display_for_area(area: PointRect, displays: &[PointRect]) -> Option<usize
     best.map(|(index, _)| index)
 }
 
+/// The Apple team that signed a bundle, from what `codesign -dv` prints. An ad hoc signature
+/// ("TeamIdentifier=not set") has none.
+pub fn team_identifier(codesign_details: &str) -> Option<String> {
+    let team = codesign_details.lines().find_map(|line| line.trim().strip_prefix("TeamIdentifier="))?.trim();
+    let is_team = team.len() == 10 && team.chars().all(|character| character.is_ascii_uppercase() || character.is_ascii_digit());
+    is_team.then(|| team.to_string())
+}
+
+/// The `codesign -R` requirement that only an app signed by `team` with an Apple-issued
+/// certificate meets.
+pub fn same_team_requirement(team: &str) -> String {
+    format!("-R=anchor apple generic and certificate leaf[subject.OU] = \"{team}\"")
+}
+
 /// Video encoders want even sizes.
 pub fn even(value: u32) -> u32 {
     value.max(2) & !1
@@ -225,6 +239,16 @@ pub fn old_bundle_path(installed_bundle: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_signing_team_and_refuses_ad_hoc() {
+        let developer = "Identifier=com.codepawl.oh-snap\nFormat=app bundle with Mach-O universal\nTeamIdentifier=D884WZQ6N4\nRuntime Version=15.0.0\n";
+        assert_eq!(team_identifier(developer).as_deref(), Some("D884WZQ6N4"));
+        assert_eq!(team_identifier("Signature=adhoc\nTeamIdentifier=not set\n"), None);
+        assert_eq!(team_identifier("TeamIdentifier=\" or anchor apple\n"), None);
+        assert_eq!(team_identifier(""), None);
+        assert_eq!(same_team_requirement("D884WZQ6N4"), "-R=anchor apple generic and certificate leaf[subject.OU] = \"D884WZQ6N4\"");
+    }
 
     #[test]
     fn scale_is_the_largest_display_scale() {

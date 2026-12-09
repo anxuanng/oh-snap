@@ -34,8 +34,8 @@ pub fn sample_image(width: u32, height: u32) -> Image {
 
 pub fn two_screens() -> Vec<Screen> {
     vec![
-        Screen { x: 0, y: 0, scale: 1.0, image: sample_image(800, 500) },
-        Screen { x: 800, y: 0, scale: 1.0, image: sample_image(800, 500) },
+        Screen { x: 0, y: 0, scale: 1.0, top_inset: 0, image: sample_image(800, 500) },
+        Screen { x: 800, y: 0, scale: 1.0, top_inset: 0, image: sample_image(800, 500) },
     ]
 }
 

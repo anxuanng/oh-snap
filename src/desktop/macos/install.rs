@@ -156,6 +156,14 @@ pub fn install_update(archive: &[u8]) -> Result<(), String> {
     result
 }
 
+/// The team that signed the app that is running now. `None` for an ad hoc build, which has no
+/// signer to hold an update to.
+fn signing_team(bundle: &Path) -> Option<String> {
+    // codesign prints the details on its error stream.
+    let output = Command::new("/usr/bin/codesign").arg("-dv").arg(bundle).output().ok()?;
+    pure::team_identifier(&String::from_utf8_lossy(&output.stderr))
+}
+
 fn swap_in(archive: &[u8], installed: &Path, staging: &Path) -> Result<(), String> {
     let zip = staging.join(pure::RELEASE_ASSET);
     std::fs::write(&zip, archive).map_err(|error| format!("could not save the update: {error}"))?;
@@ -168,6 +176,12 @@ fn swap_in(archive: &[u8], installed: &Path, staging: &Path) -> Result<(), Strin
     }
     let verify = ["--verify".to_string(), "--deep".to_string(), fresh.to_string_lossy().to_string()];
     run("/usr/bin/codesign", &verify).map_err(|error| format!("the new app is not signed properly: {error}"))?;
+    // A valid signature says nothing about who signed. The checksum file comes from the same
+    // place as the archive, so the signer is the one thing a tampered release cannot copy.
+    if let Some(team) = signing_team(installed) {
+        let same_team = ["--verify".to_string(), "--deep".to_string(), "--strict".to_string(), pure::same_team_requirement(&team), fresh.to_string_lossy().to_string()];
+        run("/usr/bin/codesign", &same_team).map_err(|_| format!("the new app is not signed by the same developer as this one (team {team})"))?;
+    }
 
     let old = pure::old_bundle_path(installed);
     let _ = std::fs::remove_dir_all(&old);
