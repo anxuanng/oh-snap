@@ -96,7 +96,7 @@ Right-click a snip and pick `pin to screen` to keep it on top of every window wh
 
 oh-snap updates itself from GitHub Releases. The tray process looks for a new version 10 seconds after it starts and then every 6 hours. It downloads the new version and checks it against the release's `SHA256SUMS.txt`. On Windows it runs the new `oh-snap.exe` once to see that it starts. It swaps the new version in between snips, never in the middle of one. If a check fails, the working version stays. A card then shows the new version. Set `Updates` to `notify` to get only the card, or to `off`.
 
-On macOS, Cmd+Shift+4 snips a region, 3 the screen, 2 a window and 7 a free shape. Cmd+Shift+6 snips the last area again, and 5 starts a recording. On Linux with X11, Print opens the overlay, Shift+Print snips the last area and Ctrl+Print the screen.
+On macOS, Cmd+Shift+4 snips a region, 3 the screen, 2 a window and 7 a free shape. Cmd+Shift+6 snips the last area again, and 5 starts a recording. With one display, the screen snip is taken at once. On Linux with X11, Print opens the overlay, Shift+Print snips the last area and Ctrl+Print the screen.
 
 ## Settings
 
