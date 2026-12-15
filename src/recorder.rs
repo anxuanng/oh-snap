@@ -158,7 +158,6 @@ pub fn start_media_foundation() -> Result<()> {
 
 fn record_started(area: PixelRect, options: RecordOptions, path: &Path, controls: &Controls) -> Result<Recording> {
     let mut capturer = Capturer::new()?;
-    capturer.capture()?;
     let area = even_area(area, capturer.screenshot())?;
     let frames_per_second = options.frames_per_second.max(1);
     let writer = open_writer(path)?;
@@ -204,16 +203,16 @@ fn record_started(area: PixelRect, options: RecordOptions, path: &Path, controls
         if now < next_frame {
             std::thread::sleep(next_frame - now);
         }
-        let screenshot = match capturer.capture() {
-            Ok(screenshot) => screenshot,
+        match canvas.draw_from(&mut capturer) {
+            Ok(true) => {}
+            Ok(false) => {
+                crate::log::write("recording ended early: the area left the screen");
+                break;
+            }
             Err(error) => {
                 crate::log::write(&format!("recording ended early: {}", error.message()));
                 break;
             }
-        };
-        if !canvas.draw(screenshot) {
-            crate::log::write("recording ended early: the area left the screen");
-            break;
         }
         if first_frame.is_none() {
             first_frame = Some(canvas.image());
@@ -420,7 +419,22 @@ impl Canvas {
         unsafe { std::slice::from_raw_parts(self.pixels, self.byte_count()) }
     }
 
+    fn pixels_mut(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.pixels, self.byte_count()) }
+    }
+
+    /// Captures only the recorded area straight into the canvas and draws the pointer on top.
+    fn draw_from(&mut self, capturer: &mut Capturer) -> Result<bool> {
+        let area = self.area;
+        if !capturer.capture_area(area, self.pixels_mut())? {
+            return Ok(false);
+        }
+        self.draw_pointer();
+        Ok(true)
+    }
+
     /// Returns false when the area is no longer on the desktop.
+    #[cfg(test)]
     fn draw(&mut self, screenshot: &Screenshot) -> bool {
         let bounds = screenshot.bounds;
         let area = self.area;

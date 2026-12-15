@@ -63,7 +63,7 @@ On macOS you can also download `oh-snap-macos.dmg` from [GitHub Releases](https:
 | --- | --- |
 | PrtSc or Win+Shift+S on Windows, Cmd+Shift+4 on macOS, Print on Linux | Opens the overlay |
 | Drag | Snips a region |
-| Click | Snips the window under the pointer. In `screen` mode, it snips the monitor |
+| Click | In `window` mode, snips the window under the pointer. In `screen` mode, snips the monitor |
 | `r` `w` `s` | Switches to region, window or screen mode |
 | Arrow keys | Move the pointer 1 px. Hold Shift to move 10 px |
 | Enter | Snips what is highlighted, or the whole monitor |
@@ -106,7 +106,7 @@ Open the settings from the tray menu or with `oh-snap settings`. A change saves 
 
 | Group | Settings |
 | --- | --- |
-| Capture | Default mode, delay of 3, 5 or 10 seconds, ask before saving, snap to windows, loupe, crosshair |
+| Capture | Default mode, delay of 3, 5 or 10 seconds, ask before saving, loupe, crosshair |
 | Effects | Drag particles: while dragging, at the start and end of the drag, or off. Shutter sound |
 | Shortcuts | PrtSc, Win+Shift+S, Win+Shift+R |
 | After capture | Copy to clipboard, save to folder, folder, PNG or JPG, result card and how long it stays, recent snips, open the editor |

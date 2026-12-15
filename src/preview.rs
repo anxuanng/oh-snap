@@ -21,7 +21,7 @@ pub fn run(folder: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let screenshot = fake_desktop(&windows);
     let graphics = Graphics::new()?;
     let scenes = [
-        ("hover-window", Mode::Region, (520, 380), None),
+        ("hover-region", Mode::Region, (520, 380), None),
         ("drag-region", Mode::Region, (1130, 640), Some((700, 300))),
         ("window-mode", Mode::Window, (1250, 200), None),
         ("screen-mode", Mode::Screen, (1500, 820), None),

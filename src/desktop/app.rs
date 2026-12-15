@@ -622,7 +622,6 @@ impl App {
         }
         let options = OverlayOptions {
             extra_tools: true,
-            snap_to_windows: self.settings.snap_to_windows,
             show_loupe: self.settings.show_loupe,
             show_crosshair: self.settings.show_crosshair,
         };

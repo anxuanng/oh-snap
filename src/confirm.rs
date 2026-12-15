@@ -75,13 +75,40 @@ const BUTTONS: [(Choice, char, &str, &str); 4] = [
     (Choice::Cancel, crate::icons::CANCEL, "[esc]", " cancel"),
 ];
 
+struct DialogBrushes {
+    rule: ID2D1SolidColorBrush,
+    text: ID2D1SolidColorBrush,
+    dim: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    accent_soft: ID2D1SolidColorBrush,
+    hover: ID2D1SolidColorBrush,
+}
+
+impl DialogBrushes {
+    fn new(target: &ID2D1RenderTarget) -> Result<Self> {
+        let brush = |color: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&color, None) };
+        Ok(Self {
+            rule: brush(style::RULE)?,
+            text: brush(style::TEXT)?,
+            dim: brush(style::TEXT_DIM)?,
+            accent: brush(style::ACCENT)?,
+            accent_soft: brush(style::ACCENT_SOFT)?,
+            hover: brush(style::HOVER)?,
+        })
+    }
+}
+
 struct Dialog {
     graphics: *const Graphics,
+    hwnd: Option<HWND>,
+    pixel_size: (i32, i32),
+    dpi: f32,
     image: *const Image,
     area: PixelRect,
     save_folder: PathBuf,
     saved_as: Option<PathBuf>,
     target: ID2D1RenderTarget,
+    brushes: DialogBrushes,
     preview: ID2D1Bitmap,
     image_size: (u32, u32),
     height: f32,
@@ -146,7 +173,7 @@ pub fn ask(graphics: &Graphics, image: &Image, near: PixelRect, save_folder: &Pa
     }
     let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target = create_target(graphics, hwnd, pixel_width, pixel_height, dpi_x as f32)?;
-    let mut dialog = Dialog::new(graphics, target, image, height, scale)?;
+    let mut dialog = Dialog::new(graphics, Some(hwnd), (pixel_width, pixel_height), dpi_x as f32, target, image, height, scale)?;
     unfinished.finished();
     dialog.save_folder = save_folder.to_path_buf();
     dialog.area = near;
@@ -296,28 +323,46 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     }
 }
 
+fn create_preview_bitmap(target: &ID2D1RenderTarget, image: &Image) -> Result<ID2D1Bitmap> {
+    let properties = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    let size = D2D_SIZE_U {
+        width: image.width,
+        height: image.height,
+    };
+    unsafe { target.CreateBitmap(size, Some(image.bgra.as_ptr() as *const _), image.width * 4, &properties) }
+}
+
 impl Dialog {
-    fn new(graphics: &Graphics, target: ID2D1RenderTarget, image: &Image, height: f32, scale: f32) -> Result<Self> {
-        let properties = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_IGNORE,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let size = D2D_SIZE_U {
-            width: image.width,
-            height: image.height,
-        };
-        let preview = unsafe { target.CreateBitmap(size, Some(image.bgra.as_ptr() as *const _), image.width * 4, &properties)? };
+    fn new(
+        graphics: &Graphics,
+        hwnd: Option<HWND>,
+        pixel_size: (i32, i32),
+        dpi: f32,
+        target: ID2D1RenderTarget,
+        image: &Image,
+        height: f32,
+        scale: f32,
+    ) -> Result<Self> {
+        let brushes = DialogBrushes::new(&target)?;
+        let preview = create_preview_bitmap(&target, image)?;
         Ok(Self {
             graphics,
+            hwnd,
+            pixel_size,
+            dpi,
             image,
             area: PixelRect { left: 0, top: 0, width: 0, height: 0 },
             save_folder: PathBuf::new(),
             saved_as: None,
             target,
+            brushes,
             preview,
             image_size: (image.width, image.height),
             height,
@@ -372,19 +417,27 @@ impl Dialog {
             .map(|(control, _)| *control)
     }
 
-    fn paint(&mut self) {
-        let target = self.target.clone();
-        let brush = |color: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&color, None) };
-        let (Ok(rule), Ok(text), Ok(dim), Ok(accent), Ok(accent_soft), Ok(hover)) = (
-            brush(style::RULE),
-            brush(style::TEXT),
-            brush(style::TEXT_DIM),
-            brush(style::ACCENT),
-            brush(style::ACCENT_SOFT),
-            brush(style::HOVER),
-        ) else {
-            return;
+    fn recreate_target(&mut self) -> Result<()> {
+        let Some(hwnd) = self.hwnd else {
+            return Err(windows::core::Error::empty());
         };
+        let target = create_target(self.graphics(), hwnd, self.pixel_size.0, self.pixel_size.1, self.dpi)?;
+        let brushes = DialogBrushes::new(&target)?;
+        let preview = create_preview_bitmap(&target, unsafe { &*self.image })?;
+        self.target = target;
+        self.brushes = brushes;
+        self.preview = preview;
+        Ok(())
+    }
+
+    fn paint(&mut self) {
+        if crate::overlay::needs_recreate(self.paint_once(), "confirm") && self.recreate_target().is_ok() {
+            let _ = crate::overlay::needs_recreate(self.paint_once(), "confirm");
+        }
+    }
+
+    fn paint_once(&mut self) -> Result<()> {
+        let target = self.target.clone();
         let hovered = self.control_at(self.pointer);
         unsafe {
             target.BeginDraw();
@@ -394,15 +447,15 @@ impl Dialog {
                 radiusX: 8.0,
                 radiusY: 8.0,
             };
-            target.DrawRoundedRectangle(&edge, &rule, 1.0, None);
+            target.DrawRoundedRectangle(&edge, &self.brushes.rule, 1.0, None);
         }
 
         let spark = D2D_RECT_F { left: PADDING - 6.0, top: 4.0, right: PADDING + 22.0, bottom: HEADER_HEIGHT };
-        self.graphics().draw_spark(&target, spark, &accent);
-        self.label(&target, "keep this snip?", PADDING + 26.0, 13.0, WIDTH / 2.0 + 60.0, &text);
+        self.graphics().draw_spark(&target, spark, &self.brushes.accent);
+        self.label(&target, "keep this snip?", PADDING + 26.0, 13.0, WIDTH / 2.0 + 60.0, &self.brushes.text);
         let size_text = format!("{} × {}", self.image_size.0, self.image_size.1);
         let (size_width, _) = self.graphics().measure(&size_text);
-        self.label(&target, &size_text, WIDTH - PADDING - size_width, 13.0, WIDTH - PADDING + 2.0, &dim);
+        self.label(&target, &size_text, WIDTH - PADDING - size_width, 13.0, WIDTH - PADDING + 2.0, &self.brushes.dim);
 
         let frame = preview_rect(self.image_size.0, self.image_size.1, 0.0);
         unsafe {
@@ -413,7 +466,7 @@ impl Dialog {
                 right: frame.right + 0.5,
                 bottom: frame.bottom + 0.5,
             };
-            target.DrawRectangle(&outline, &rule, 1.0, None);
+            target.DrawRectangle(&outline, &self.brushes.rule, 1.0, None);
         }
 
         let mut controls = Vec::new();
@@ -428,9 +481,9 @@ impl Dialog {
             bottom: row_top + BUTTON_HEIGHT,
         };
         if hovered == Some(Control::StopAsking) {
-            self.fill(&target, toggle, &hover);
+            self.fill(&target, toggle, &self.brushes.hover);
         }
-        let toggle_brush = if self.stop_asking { &text } else { &dim };
+        let toggle_brush = if self.stop_asking { &self.brushes.text } else { &self.brushes.dim };
         self.label(&target, toggle_label, PADDING, text_top, toggle.right, toggle_brush);
         controls.push((Control::StopAsking, toggle));
 
@@ -448,11 +501,15 @@ impl Dialog {
             let control = Control::Choose(*choice);
             let primary = *choice == Choice::Save;
             if primary {
-                self.fill(&target, button, &accent_soft);
+                self.fill(&target, button, &self.brushes.accent_soft);
             } else if hovered == Some(control) {
-                self.fill(&target, button, &hover);
+                self.fill(&target, button, &self.brushes.hover);
             }
-            let (key_brush, name_brush) = if primary { (&accent, &accent) } else { (&dim, &text) };
+            let (key_brush, name_brush) = if primary {
+                (&self.brushes.accent, &self.brushes.accent)
+            } else {
+                (&self.brushes.dim, &self.brushes.text)
+            };
             let icon_area = D2D_RECT_F { left: button.left + 6.0, top: button.top, right: button.left + 6.0 + ICON_SLOT, bottom: button.bottom };
             self.graphics().draw_icon(&target, *icon, icon_area, name_brush);
             self.label(&target, key, button.left + 10.0 + ICON_SLOT, text_top, button.right, key_brush);
@@ -461,9 +518,7 @@ impl Dialog {
             right = button.left - 4.0;
         }
         self.controls = controls;
-        unsafe {
-            let _ = target.EndDraw(None, None);
-        }
+        unsafe { target.EndDraw(None, None) }
     }
 
     fn fill(&self, target: &ID2D1RenderTarget, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
@@ -516,7 +571,7 @@ pub fn render_offscreen(graphics: &Graphics, image: &Image, hovered: Option<(f32
         minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
     };
     let target: ID2D1RenderTarget = unsafe { graphics.d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)? }.cast()?;
-    let mut dialog = Dialog::new(graphics, target, image, height, 1.0)?;
+    let mut dialog = Dialog::new(graphics, None, (width as i32, pixel_height as i32), 96.0, target, image, height, 1.0)?;
     dialog.paint();
     if let Some(pointer) = hovered {
         dialog.pointer = pointer;

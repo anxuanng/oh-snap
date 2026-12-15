@@ -40,9 +40,11 @@ const LARGEST_SHARE: f32 = 0.8;
 
 struct Pin {
     graphics: *const Graphics,
+    hwnd: HWND,
     image: Image,
     target: ID2D1HwndRenderTarget,
     bitmap: ID2D1Bitmap,
+    accent: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     opacity: f32,
 }
 
@@ -73,12 +75,15 @@ pub fn open(graphics: &Graphics, image: Image, area: PixelRect) -> Result<()> {
     let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target = create_target(graphics, hwnd, width, height)?;
     let bitmap = create_bitmap(&target, &image)?;
+    let accent = unsafe { target.CreateSolidColorBrush(&style::ACCENT, None)? };
     unfinished.finished();
     let pin = Box::new(Pin {
         graphics,
+        hwnd,
         image,
         target,
         bitmap,
+        accent,
         opacity: 1.0,
     });
     unsafe {
@@ -246,7 +251,27 @@ impl Pin {
         unsafe { &*self.graphics }
     }
 
-    fn paint(&self) {
+    fn recreate_target(&mut self) -> Result<()> {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut rect)? };
+        let width = (rect.right - rect.left).max(1);
+        let height = (rect.bottom - rect.top).max(1);
+        let target = create_target(self.graphics(), self.hwnd, width, height)?;
+        let bitmap = create_bitmap(&target, &self.image)?;
+        let accent = unsafe { target.CreateSolidColorBrush(&style::ACCENT, None)? };
+        self.target = target;
+        self.bitmap = bitmap;
+        self.accent = accent;
+        Ok(())
+    }
+
+    fn paint(&mut self) {
+        if crate::overlay::needs_recreate(self.paint_once(), "pin") && self.recreate_target().is_ok() {
+            let _ = crate::overlay::needs_recreate(self.paint_once(), "pin");
+        }
+    }
+
+    fn paint_once(&self) -> Result<()> {
         let target = &self.target;
         let size = unsafe { target.GetSize() };
         let frame = D2D_RECT_F {
@@ -266,10 +291,8 @@ impl Pin {
             target.Clear(Some(&style::INK));
             target.DrawBitmap(&self.bitmap, Some(&frame), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
             // An accent edge tells a pin apart from the screen under it.
-            if let Ok(accent) = target.CreateSolidColorBrush(&style::ACCENT, None) {
-                target.DrawRectangle(&edge, &accent, 1.0, None);
-            }
-            let _ = target.EndDraw(None, None);
+            target.DrawRectangle(&edge, &self.accent, 1.0, None);
+            target.EndDraw(None, None)
         }
     }
 

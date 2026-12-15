@@ -59,10 +59,37 @@ struct Look {
     hovered: Option<Button>,
 }
 
+struct BarBrushes {
+    text: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    dim: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    hover: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    failure: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    accent: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    rule: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+}
+
+impl BarBrushes {
+    fn new(target: &ID2D1RenderTarget) -> Result<Self> {
+        let brush = |color| unsafe { target.CreateSolidColorBrush(&color, None) };
+        Ok(Self {
+            text: brush(style::TEXT)?,
+            dim: brush(style::TEXT_DIM)?,
+            hover: brush(style::HOVER)?,
+            failure: brush(style::FAILURE)?,
+            accent: brush(style::ACCENT)?,
+            rule: brush(style::RULE)?,
+        })
+    }
+}
+
 struct Bar {
     graphics: *const Graphics,
+    hwnd: HWND,
+    pixel_size: (i32, i32),
+    dpi: f32,
     controls: Arc<Controls>,
     target: ID2D1RenderTarget,
+    brushes: BarBrushes,
     scale: f32,
     hovered: Option<Button>,
     buttons: Vec<(Button, D2D_RECT_F)>,
@@ -218,11 +245,16 @@ fn open_bar(graphics: &Graphics, controls: Arc<Controls>, area: PixelRect) -> Re
     }
     let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target = create_target(graphics, hwnd, width, height, dpi_x as f32)?;
+    let brushes = BarBrushes::new(&target)?;
     unfinished.finished();
     let bar = Box::new(Bar {
         graphics,
+        hwnd,
+        pixel_size: (width, height),
+        dpi: dpi_x as f32,
         controls,
         target,
+        brushes,
         scale,
         hovered: None,
         buttons: Vec::new(),
@@ -327,6 +359,15 @@ impl Bar {
             .map(|(button, _)| *button)
     }
 
+    fn recreate_target(&mut self) -> Result<()> {
+        let graphics = unsafe { &*self.graphics };
+        let target = create_target(graphics, self.hwnd, self.pixel_size.0, self.pixel_size.1, self.dpi)?;
+        let brushes = BarBrushes::new(&target)?;
+        self.target = target;
+        self.brushes = brushes;
+        Ok(())
+    }
+
     fn paint(&mut self) {
         let look = Look {
             recorded_milliseconds: self.controls.recorded_milliseconds.load(Ordering::SeqCst),
@@ -335,23 +376,18 @@ impl Bar {
             hovered: self.hovered,
         };
         let graphics = unsafe { &*self.graphics };
-        self.buttons = draw(graphics, &self.target, &look);
+        let (buttons, end) = draw(graphics, &self.target, &self.brushes, &look);
+        self.buttons = buttons;
+        if crate::overlay::needs_recreate(end, "recording bar") && self.recreate_target().is_ok() {
+            let (buttons, end) = draw(graphics, &self.target, &self.brushes, &look);
+            self.buttons = buttons;
+            let _ = crate::overlay::needs_recreate(end, "recording bar");
+        }
     }
 }
 
-/// Draws the bar and returns where its buttons ended up.
-fn draw(graphics: &Graphics, target: &ID2D1RenderTarget, look: &Look) -> Vec<(Button, D2D_RECT_F)> {
-    let brush = |color| unsafe { target.CreateSolidColorBrush(&color, None) };
-    let (Ok(text), Ok(dim), Ok(hover), Ok(failure), Ok(accent), Ok(rule)) = (
-        brush(style::TEXT),
-        brush(style::TEXT_DIM),
-        brush(style::HOVER),
-        brush(style::FAILURE),
-        brush(style::ACCENT),
-        brush(style::RULE),
-    ) else {
-        return Vec::new();
-    };
+/// Draws the bar and returns where its buttons ended up plus the `EndDraw` result.
+fn draw(graphics: &Graphics, target: &ID2D1RenderTarget, brushes: &BarBrushes, look: &Look) -> (Vec<(Button, D2D_RECT_F)>, Result<()>) {
     let middle = BAR_HEIGHT / 2.0;
     let text_top = middle - 9.0;
     let mut buttons = Vec::new();
@@ -363,23 +399,23 @@ fn draw(graphics: &Graphics, target: &ID2D1RenderTarget, look: &Look) -> Vec<(Bu
             radiusX: 8.0,
             radiusY: 8.0,
         };
-        target.DrawRoundedRectangle(&edge, &rule, 1.0, None);
+        target.DrawRoundedRectangle(&edge, &brushes.rule, 1.0, None);
     }
     if look.saving {
         let spark = D2D_RECT_F { left: 6.0, top: 0.0, right: 26.0, bottom: BAR_HEIGHT - 1.0 };
-        graphics.draw_spark(target, spark, &accent);
-        crate::overlay::draw_label(graphics, target, "saving…", 30.0, text_top, &text);
+        graphics.draw_spark(target, spark, &brushes.accent);
+        crate::overlay::draw_label(graphics, target, "saving…", 30.0, text_top, &brushes.text);
     } else {
         // A red dot records; two accent bars are paused. The shape says it, not only the colour.
         if look.paused {
             let icon = D2D_RECT_F { left: 8.0, top: 0.0, right: 28.0, bottom: BAR_HEIGHT };
-            graphics.draw_icon(target, crate::icons::PAUSE, icon, &accent);
+            graphics.draw_icon(target, crate::icons::PAUSE, icon, &brushes.accent);
         } else {
             let dot = D2D1_ELLIPSE { point: Vector2 { X: 18.0, Y: middle }, radiusX: 5.0, radiusY: 5.0 };
-            unsafe { target.FillEllipse(&dot, &failure) };
+            unsafe { target.FillEllipse(&dot, &brushes.failure) };
         }
         let time = crate::recorder::clock_text(look.recorded_milliseconds);
-        crate::overlay::draw_label(graphics, target, &time, 32.0, text_top, if look.paused { &dim } else { &text });
+        crate::overlay::draw_label(graphics, target, &time, 32.0, text_top, if look.paused { &brushes.dim } else { &brushes.text });
         let mut right = BAR_WIDTH - 6.0;
         let pause_item = if look.paused { (crate::icons::PLAY, "go on") } else { (crate::icons::PAUSE, "pause") };
         let items = [(Button::Stop, crate::icons::STOP, "stop"), (Button::Pause, pause_item.0, pause_item.1)];
@@ -393,19 +429,17 @@ fn draw(graphics: &Graphics, target: &ID2D1RenderTarget, look: &Look) -> Vec<(Bu
             };
             if look.hovered == Some(button) {
                 let shape = D2D1_ROUNDED_RECT { rect, radiusX: 4.0, radiusY: 4.0 };
-                unsafe { target.FillRoundedRectangle(&shape, &hover) };
+                unsafe { target.FillRoundedRectangle(&shape, &brushes.hover) };
             }
             let icon_area = D2D_RECT_F { left: rect.left + 5.0, top: rect.top, right: rect.left + 25.0, bottom: rect.bottom };
-            graphics.draw_icon(target, icon, icon_area, &accent);
-            crate::overlay::draw_label(graphics, target, label, rect.left + 27.0, text_top, &text);
+            graphics.draw_icon(target, icon, icon_area, &brushes.accent);
+            crate::overlay::draw_label(graphics, target, label, rect.left + 27.0, text_top, &brushes.text);
             buttons.push((button, rect));
             right = rect.left - 2.0;
         }
     }
-    unsafe {
-        let _ = target.EndDraw(None, None);
-    }
-    buttons
+    let end = unsafe { target.EndDraw(None, None) };
+    (buttons, end)
 }
 
 /// Draws the bar into memory for `oh-snap preview`. Returns BGRA pixels and the size.
@@ -430,13 +464,15 @@ pub fn render_offscreen(graphics: &Graphics, paused: bool, saving: bool) -> Resu
         minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
     };
     let target = unsafe { graphics.d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)? };
+    let brushes = BarBrushes::new(&target)?;
     let look = Look {
         recorded_milliseconds: 83_000,
         paused,
         saving,
         hovered: None,
     };
-    draw(graphics, &target, &look);
+    let (_, end) = draw(graphics, &target, &brushes, &look);
+    end?;
     let stride = width * 4;
     let mut pixels = vec![0u8; (stride * height) as usize];
     unsafe { bitmap.CopyPixels(std::ptr::null(), stride, &mut pixels)? };
