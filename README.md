@@ -237,7 +237,7 @@ On macOS and Linux, `src/desktop` is one app for both:
 - The Windows exe is not code-signed yet. Smart App Control or SmartScreen can block it on some computers. The macOS app is signed and notarized.
 - Windows does not let a normal process get keys while an elevated window has focus. In that case, use the tray icon.
 - Protected video (DRM) shows as black, and the UAC prompt cannot be captured.
-- Rotated monitors and HDR monitors are not tested yet.
+- Rotated monitors are not tested yet. On HDR monitors, highlights brighter than normal white are saved at full SDR brightness.
 - On Wayland, apps cannot see other windows, so the window mode works on X11 only.
 
 ## Next

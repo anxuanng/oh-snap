@@ -25,6 +25,7 @@ features = [
     "Media_Ocr",
     "Security_Cryptography",
     "Storage_Streams",
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
