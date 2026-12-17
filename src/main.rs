@@ -52,6 +52,8 @@ mod editor;
 #[cfg(windows)]
 mod gif_export;
 #[cfg(windows)]
+mod hdr;
+#[cfg(windows)]
 mod image_menu;
 #[cfg(windows)]
 mod install;

@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_ROTATE90,
     DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -111,6 +111,7 @@ struct MonitorDuplication {
     staging: Option<ID3D11Texture2D>,
     desktop_rect: PixelRect,
     rotation: DXGI_MODE_ROTATION,
+    device_name: [u16; 32],
 }
 
 pub struct Capturer {
@@ -313,6 +314,8 @@ impl MonitorDuplication {
             width: latest_desc.Width as usize,
             height: latest_desc.Height as usize,
         };
+        let mut converted = Vec::new();
+        let source = self.as_bgra(source, latest_desc.Format, &mut converted);
         write_into_screenshot(&source, self.desktop_rect, self.rotation, screenshot);
         unsafe { self.context.Unmap(&staging, 0) };
         Ok(())
@@ -350,9 +353,25 @@ impl MonitorDuplication {
             width: box_width as usize,
             height: box_height as usize,
         };
+        let mut converted = Vec::new();
+        let source = self.as_bgra(source, latest_desc.Format, &mut converted);
         write_subregion_into_area(&source, overlap, area, self.rotation, destination);
         unsafe { self.context.Unmap(&staging, 0) };
         Ok(())
+    }
+
+    /// The frame as 8-bit BGRA. An HDR frame is converted into `converted`, which must outlive
+    /// the returned frame; any other frame is returned as it is.
+    fn as_bgra(&self, source: MappedFrame, format: DXGI_FORMAT, converted: &mut Vec<u8>) -> MappedFrame {
+        if format != DXGI_FORMAT_R16G16B16A16_FLOAT {
+            return source;
+        }
+        // Asked every time: the brightness slider moves it without a new duplication.
+        let white = crate::hdr::sdr_white(&self.device_name).unwrap_or(1.0);
+        let byte_count = source.row_pitch * (source.height - 1) + source.width * crate::hdr::BYTES_PER_HDR_PIXEL;
+        let hdr_bytes = unsafe { std::slice::from_raw_parts(source.data, byte_count) };
+        *converted = crate::hdr::to_bgra(hdr_bytes, source.row_pitch, source.width, source.height, white);
+        MappedFrame { data: converted.as_ptr(), row_pitch: source.width * 4, ..source }
     }
 
     /// Reuses `existing` when it already has the size and usage asked for.
@@ -553,6 +572,7 @@ fn open_adapter_monitors(adapter: &IDXGIAdapter1, monitors: &mut Vec<MonitorDupl
             staging: None,
             desktop_rect: PixelRect::from_edges(coordinates.left, coordinates.top, coordinates.right, coordinates.bottom),
             rotation: output_desc.Rotation,
+            device_name: output_desc.DeviceName,
         });
     }
     Ok(())
@@ -578,9 +598,11 @@ fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceC
 }
 
 fn duplicate_output(output: &windows::Win32::Graphics::Dxgi::IDXGIOutput, device: &ID3D11Device) -> Result<IDXGIOutputDuplication> {
-    // DuplicateOutput1 asks for 8-bit BGRA, which also gives a readable frame on HDR displays.
+    // 8-bit frames of an HDR display come with everything above 80 nits clipped, so those are
+    // taken as floats and converted in `hdr`.
+    let format = if crate::hdr::is_hdr(output) { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
     if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-        if let Ok(duplication) = unsafe { output5.DuplicateOutput1(device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) } {
+        if let Ok(duplication) = unsafe { output5.DuplicateOutput1(device, 0, &[format]) } {
             return Ok(duplication);
         }
     }
