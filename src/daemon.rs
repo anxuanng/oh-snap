@@ -1339,9 +1339,13 @@ pub fn trim_memory() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn print_screen_recovers_after_a_missed_key_up() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         clear_swallow_states();
         let none = Modifiers::default();
         assert_eq!(
@@ -1367,6 +1371,7 @@ mod tests {
 
     #[test]
     fn win_or_alt_print_screen_stays_with_windows_and_shift_repeats_last() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         clear_swallow_states();
         let win = Modifiers { windows_key: true, ..Default::default() };
         let alt = Modifiers { alt: true, ..Default::default() };
