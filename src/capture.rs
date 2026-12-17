@@ -7,7 +7,7 @@
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
@@ -107,6 +107,8 @@ struct MonitorDuplication {
     duplication: IDXGIOutputDuplication,
     /// The latest desktop image, kept in video memory between snips.
     latest_frame: Option<ID3D11Texture2D>,
+    /// Reused across recording frames, sized only to the recorded portion of this monitor.
+    staging: Option<ID3D11Texture2D>,
     desktop_rect: PixelRect,
     rotation: DXGI_MODE_ROTATION,
 }
@@ -144,17 +146,50 @@ impl Capturer {
         Ok(&self.screenshot)
     }
 
+    /// Captures only `area` straight into `destination` (`area.width * area.height * 4` BGRA bytes),
+    /// touching only monitors that overlap `area` and reusing a staging texture sized to that overlap.
+    /// Returns `Ok(false)` when `area` is no longer inside the desktop bounds.
+    pub fn capture_area(&mut self, area: PixelRect, destination: &mut [u8]) -> Result<bool> {
+        if !rect_inside(area, self.screenshot.bounds) {
+            return Ok(false);
+        }
+        if let Err(first_error) = self.capture_area_once(area, destination) {
+            crate::log::write(&format!("capture failed once, rebuilding: {}", first_error.message()));
+            self.rebuild_duplications()?;
+            if !rect_inside(area, self.screenshot.bounds) {
+                return Ok(false);
+            }
+            self.capture_area_once(area, destination)?;
+        }
+        Ok(true)
+    }
+
+    fn capture_area_once(&mut self, area: PixelRect, destination: &mut [u8]) -> Result<()> {
+        for monitor in &mut self.monitors {
+            let Some(overlap) = monitor.desktop_rect.intersect(&area) else {
+                continue;
+            };
+            monitor.update_frame()?;
+            monitor.read_back_area(overlap, area, destination)?;
+        }
+        Ok(())
+    }
+
     /// The old duplications are released first: a process may hold only one per output, and
     /// DuplicateOutput answers a second one with E_INVALIDARG. Right after a display or
     /// desktop switch the new ones can fail for a moment, so a few tries are spaced out.
     fn rebuild(&mut self) -> Result<()> {
+        self.rebuild_duplications()?;
+        self.read_back()
+    }
+
+    fn rebuild_duplications(&mut self) -> Result<()> {
         const ATTEMPTS: u32 = 3;
         const PAUSE_BETWEEN_ATTEMPTS: std::time::Duration = std::time::Duration::from_millis(150);
         self.monitors.clear();
         let mut attempt = 1;
         loop {
-            let rebuilt = Capturer::new().and_then(|mut capturer| capturer.read_back().map(|()| capturer));
-            match rebuilt {
+            match Capturer::new() {
                 Ok(capturer) => {
                     *self = capturer;
                     return Ok(());
@@ -173,9 +208,12 @@ impl Capturer {
         &self.screenshot
     }
 
-    /// Frees the CPU copy between snips; the frames stay in video memory.
+    /// Frees the CPU copy and any recording staging textures between snips; the frames stay in video memory.
     pub fn release_cpu_memory(&mut self) {
         self.screenshot.pixels = Vec::new();
+        for monitor in &mut self.monitors {
+            monitor.staging = None;
+        }
     }
 
     fn update_frames(&mut self) -> Result<()> {
@@ -280,6 +318,43 @@ impl MonitorDuplication {
         Ok(())
     }
 
+    fn read_back_area(&mut self, overlap: PixelRect, area: PixelRect, destination: &mut [u8]) -> Result<()> {
+        let Some(latest) = &self.latest_frame else {
+            return Ok(());
+        };
+        let mut latest_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { latest.GetDesc(&mut latest_desc) };
+        let Some(src_box) = source_box(overlap, self.desktop_rect, self.rotation, latest_desc.Width, latest_desc.Height) else {
+            return Ok(());
+        };
+        let box_width = src_box.right - src_box.left;
+        let box_height = src_box.bottom - src_box.top;
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: box_width,
+            Height: box_height,
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..latest_desc
+        };
+        let staging = self.texture_like(&self.staging, &staging_desc)?;
+        self.staging = Some(staging.clone());
+        unsafe {
+            self.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, latest, 0, Some(&src_box));
+        }
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))? };
+        let source = MappedFrame {
+            data: mapped.pData as *const u8,
+            row_pitch: mapped.RowPitch as usize,
+            width: box_width as usize,
+            height: box_height as usize,
+        };
+        write_subregion_into_area(&source, overlap, area, self.rotation, destination);
+        unsafe { self.context.Unmap(&staging, 0) };
+        Ok(())
+    }
+
     /// Reuses `existing` when it already has the size and usage asked for.
     fn texture_like(&self, existing: &Option<ID3D11Texture2D>, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D> {
         if let Some(existing) = existing {
@@ -300,6 +375,82 @@ struct MappedFrame {
     row_pitch: usize,
     width: usize,
     height: usize,
+}
+
+fn rect_inside(area: PixelRect, bounds: PixelRect) -> bool {
+    area.left >= bounds.left && area.top >= bounds.top && area.right() <= bounds.right() && area.bottom() <= bounds.bottom()
+}
+
+/// The region of a monitor's raw DXGI texture that corresponds to `overlap` in desktop pixels.
+fn source_box(
+    overlap: PixelRect,
+    desktop_rect: PixelRect,
+    rotation: DXGI_MODE_ROTATION,
+    texture_width: u32,
+    texture_height: u32,
+) -> Option<D3D11_BOX> {
+    let x0 = (overlap.left - desktop_rect.left).max(0) as u32;
+    let y0 = (overlap.top - desktop_rect.top).max(0) as u32;
+    let w = overlap.width.max(0) as u32;
+    let h = overlap.height.max(0) as u32;
+    let (left, top, right, bottom) = if rotation == DXGI_MODE_ROTATION_ROTATE90 {
+        (y0, texture_height.saturating_sub(x0 + w), y0 + h, texture_height.saturating_sub(x0))
+    } else if rotation == DXGI_MODE_ROTATION_ROTATE180 {
+        (
+            texture_width.saturating_sub(x0 + w),
+            texture_height.saturating_sub(y0 + h),
+            texture_width.saturating_sub(x0),
+            texture_height.saturating_sub(y0),
+        )
+    } else if rotation == DXGI_MODE_ROTATION_ROTATE270 {
+        (texture_width.saturating_sub(y0 + h), x0, texture_width.saturating_sub(y0), x0 + w)
+    } else {
+        (x0, y0, x0 + w, y0 + h)
+    };
+    let right = right.min(texture_width);
+    let bottom = bottom.min(texture_height);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(D3D11_BOX { left, top, front: 0, right, bottom, back: 1 })
+}
+
+/// Copies a staged subregion of one monitor into its place in `area`'s BGRA buffer.
+fn write_subregion_into_area(
+    source: &MappedFrame,
+    overlap: PixelRect,
+    area: PixelRect,
+    rotation: DXGI_MODE_ROTATION,
+    destination: &mut [u8],
+) {
+    let stride = area.width as usize * 4;
+    let origin_x = (overlap.left - area.left) as usize;
+    let origin_y = (overlap.top - area.top) as usize;
+    let out_width = overlap.width as usize;
+    let out_height = overlap.height as usize;
+
+    for out_y in 0..out_height {
+        let row_start = (origin_y + out_y) * stride + origin_x * 4;
+        let out_row = &mut destination[row_start..row_start + out_width * 4];
+        if rotation == DXGI_MODE_ROTATION_ROTATE90
+            || rotation == DXGI_MODE_ROTATION_ROTATE180
+            || rotation == DXGI_MODE_ROTATION_ROTATE270
+        {
+            for out_x in 0..out_width {
+                let (source_x, source_y) = rotated_source(out_x, out_y, source, rotation);
+                let source_pixel = unsafe {
+                    std::slice::from_raw_parts(source.data.add(source_y * source.row_pitch + source_x * 4), 4)
+                };
+                out_row[out_x * 4..out_x * 4 + 4].copy_from_slice(source_pixel);
+            }
+        } else {
+            let copy_width = out_width.min(source.width) * 4;
+            let source_row =
+                unsafe { std::slice::from_raw_parts(source.data.add(out_y * source.row_pitch), copy_width) };
+            out_row[..copy_width].copy_from_slice(source_row);
+        }
+        force_opaque(out_row);
+    }
 }
 
 /// Copies one monitor's frame into its place in the composite, undoing display rotation.
@@ -399,6 +550,7 @@ fn open_adapter_monitors(adapter: &IDXGIAdapter1, monitors: &mut Vec<MonitorDupl
             device,
             duplication,
             latest_frame: None,
+            staging: None,
             desktop_rect: PixelRect::from_edges(coordinates.left, coordinates.top, coordinates.right, coordinates.bottom),
             rotation: output_desc.Rotation,
         });
@@ -494,6 +646,64 @@ pub static REAL_SCREEN_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
+
+    #[test]
+    fn subregion_readback_matches_full_readback_for_every_rotation() {
+        let rotations = [
+            (DXGI_MODE_ROTATION_IDENTITY, 12u32, 8u32, 12i32, 8i32),
+            (DXGI_MODE_ROTATION_ROTATE90, 8u32, 12u32, 12i32, 8i32),
+            (DXGI_MODE_ROTATION_ROTATE180, 12u32, 8u32, 12i32, 8i32),
+            (DXGI_MODE_ROTATION_ROTATE270, 8u32, 12u32, 12i32, 8i32),
+        ];
+        for (rotation, tex_w, tex_h, desk_w, desk_h) in rotations {
+            let mut raw = vec![0u8; (tex_w * tex_h * 4) as usize];
+            for y in 0..tex_h {
+                for x in 0..tex_w {
+                    let offset = ((y * tex_w + x) * 4) as usize;
+                    raw[offset] = (x * 17 + y) as u8;
+                    raw[offset + 1] = (y * 23 + x) as u8;
+                    raw[offset + 2] = (x + y * 7) as u8;
+                    raw[offset + 3] = 42;
+                }
+            }
+            let desktop = PixelRect { left: 10, top: 20, width: desk_w, height: desk_h };
+            let mut full = Screenshot {
+                bounds: desktop,
+                monitors: vec![desktop],
+                pixels: vec![0; (desk_w * desk_h * 4) as usize],
+            };
+            let full_source = MappedFrame {
+                data: raw.as_ptr(),
+                row_pitch: (tex_w * 4) as usize,
+                width: tex_w as usize,
+                height: tex_h as usize,
+            };
+            write_into_screenshot(&full_source, desktop, rotation, &mut full);
+
+            let area = PixelRect { left: 13, top: 22, width: 6, height: 4 };
+            let overlap = desktop.intersect(&area).unwrap();
+            let src_box = source_box(overlap, desktop, rotation, tex_w, tex_h).unwrap();
+            let box_w = (src_box.right - src_box.left) as usize;
+            let box_h = (src_box.bottom - src_box.top) as usize;
+            let mut staged = vec![0u8; box_w * box_h * 4];
+            for row in 0..box_h {
+                let src_start = ((src_box.top as usize + row) * tex_w as usize + src_box.left as usize) * 4;
+                staged[row * box_w * 4..(row + 1) * box_w * 4].copy_from_slice(&raw[src_start..src_start + box_w * 4]);
+            }
+            let mut sub_out = vec![0u8; (area.width * area.height * 4) as usize];
+            let sub_source = MappedFrame {
+                data: staged.as_ptr(),
+                row_pitch: box_w * 4,
+                width: box_w,
+                height: box_h,
+            };
+            write_subregion_into_area(&sub_source, overlap, area, rotation, &mut sub_out);
+
+            let cropped = crate::output::crop(&full, area).unwrap();
+            assert_eq!(sub_out, cropped.bgra, "mismatch for rotation {:?}", rotation);
+        }
+    }
 
     /// Needs a desktop: `cargo test -- --ignored`. A second duplication of a held output is
     /// refused, which is why a rebuild must let go of the old ones first.

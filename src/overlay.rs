@@ -1,10 +1,12 @@
 //! The selection overlay: the frozen screenshot under a shade, a terminal-style toolbar,
 //! a loupe, and region, window or screen picking.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use windows_numerics::Vector2;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
@@ -84,6 +86,8 @@ pub struct Graphics {
     pub(crate) spark_format: IDWriteTextFormat,
     /// Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10.
     pub(crate) icon_format: IDWriteTextFormat,
+    measure_cache: RefCell<HashMap<String, (f32, f32)>>,
+    annotation_formats: RefCell<Vec<(u32, IDWriteTextFormat)>>,
 }
 
 impl Graphics {
@@ -120,7 +124,35 @@ impl Graphics {
             label_format,
             spark_format,
             icon_format,
+            measure_cache: RefCell::new(HashMap::new()),
+            annotation_formats: RefCell::new(Vec::new()),
         })
+    }
+
+    /// Cached text format for annotations at `size` dips, so paints do not rebuild one per frame.
+    pub(crate) fn annotation_text_format(&self, size: f32) -> Result<IDWriteTextFormat> {
+        use windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT_SEMI_BOLD;
+        let key = (size * 4.0).round().max(1.0) as u32;
+        if let Some((_, format)) = self.annotation_formats.borrow().iter().find(|(cached, _)| *cached == key) {
+            return Ok(format.clone());
+        }
+        let format = unsafe {
+            self.dwrite.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!("en-us"),
+            )?
+        };
+        let mut cache = self.annotation_formats.borrow_mut();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.push((key, format.clone()));
+        Ok(format)
     }
 
     /// Draws one glyph of the Windows icon font, centred in `area`.
@@ -147,6 +179,9 @@ impl Graphics {
     }
 
     pub(crate) fn measure(&self, text: &str) -> (f32, f32) {
+        if let Some(&cached) = self.measure_cache.borrow().get(text) {
+            return cached;
+        }
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let layout = unsafe { self.dwrite.CreateTextLayout(&utf16, &self.label_format, 10_000.0, 1_000.0) };
         let Ok(layout) = layout else {
@@ -156,7 +191,13 @@ impl Graphics {
         if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
             return (text.len() as f32 * 8.0, style::LABEL_SIZE * 1.3);
         }
-        (metrics.widthIncludingTrailingWhitespace, metrics.height)
+        let measured = (metrics.widthIncludingTrailingWhitespace, metrics.height);
+        let mut cache = self.measure_cache.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(text.to_string(), measured);
+        measured
     }
 }
 
@@ -198,7 +239,6 @@ pub struct OverlayOptions {
     pub particles: ParticleMode,
     pub show_loupe: bool,
     pub show_crosshair: bool,
-    pub snap_to_windows: bool,
     /// Offers video, text and colour; the tray process handles those, the plain CLI does not.
     pub extra_tools: bool,
     pub start_tool: Tool,
@@ -228,11 +268,13 @@ struct Brushes {
     accent_soft: ID2D1SolidColorBrush,
     shade: ID2D1SolidColorBrush,
     crosshair: ID2D1SolidColorBrush,
+    swatch: ID2D1SolidColorBrush,
 }
 
 struct OverlayState {
     graphics: *const Graphics,
     screenshot: *const Screenshot,
+    hwnd: Option<HWND>,
     window_rects: Vec<PixelRect>,
     mode: Mode,
     cursor: (i32, i32),
@@ -259,7 +301,6 @@ struct OverlayState {
     particle_mode: ParticleMode,
     show_loupe: bool,
     show_crosshair: bool,
-    snap_to_windows: bool,
     /// With start-and-end particles the overlay stays a moment so the last burst shows.
     close_at: Option<Instant>,
     shutter_on_release: bool,
@@ -310,13 +351,12 @@ pub fn select_area(graphics: &Graphics, screenshot: &Screenshot, options: Overla
     let mut cursor_point = POINT::default();
     unsafe { GetCursorPos(&mut cursor_point)? };
     let cursor = (cursor_point.x, cursor_point.y);
-    let mut state = OverlayState::new(graphics, screenshot, target, window_rects, options.start_mode, cursor)?;
+    let mut state = OverlayState::new(graphics, screenshot, Some(hwnd), target, window_rects, options.start_mode, cursor)?;
     unfinished.finished();
     state.close_after_first_frame = options.close_after_first_frame;
     state.particle_mode = options.particles;
     state.show_loupe = options.show_loupe;
     state.show_crosshair = options.show_crosshair;
-    state.snap_to_windows = options.snap_to_windows;
     state.extra_tools = options.extra_tools;
     state.tool = options.start_tool;
     state.shutter_on_release = options.shutter_on_release;
@@ -454,7 +494,7 @@ pub fn render_offscreen(graphics: &Graphics, screenshot: &Screenshot, scene: Pre
         minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
     };
     let target = unsafe { graphics.d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)? };
-    let mut state = OverlayState::new(graphics, screenshot, target, scene.window_rects, scene.mode, scene.cursor)?;
+    let mut state = OverlayState::new(graphics, screenshot, None, target, scene.window_rects, scene.mode, scene.cursor)?;
     state.press_point = scene.drag_from;
     state.dragging = scene.drag_from.is_some();
     if scene.mode == Mode::Freeform {
@@ -559,7 +599,24 @@ fn create_brushes(target: &ID2D1RenderTarget) -> Result<Brushes> {
         accent_soft: brush(style::ACCENT_SOFT)?,
         shade: brush(style::SHADE)?,
         crosshair: brush(style::CROSSHAIR)?,
+        swatch: brush(style::INK)?,
     })
+}
+
+fn is_lost_device(result: &Result<()>) -> bool {
+    matches!(result, Err(error) if error.code() == D2DERR_RECREATE_TARGET)
+}
+
+/// Checks the result of Direct2D's `EndDraw`. Returns true when the device was lost and
+/// the window should rebuild its render target and paint again; logs any other error.
+pub(crate) fn needs_recreate(result: Result<()>, where_from: &str) -> bool {
+    if is_lost_device(&result) {
+        return true;
+    }
+    if let Err(error) = result {
+        crate::log::write(&format!("{where_from} EndDraw failed: {}", error.message()));
+    }
+    false
 }
 
 fn create_dash(graphics: &Graphics) -> Result<ID2D1StrokeStyle> {
@@ -647,10 +704,12 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, message: u32, wparam: WPARAM,
             }
             if let Some(item) = state.toolbar_item_at(state.cursor) {
                 match item {
-                    ToolbarItem::Mode(mode) => state.mode = mode,
-                    ToolbarItem::Tool(tool) => state.toggle_tool(tool),
+                    ToolbarItem::Mode(mode) => state.set_mode(mode),
+                    ToolbarItem::Tool(tool) => {
+                        state.toggle_tool(tool);
+                        state.paint();
+                    }
                 }
-                state.paint();
                 return LRESULT(0);
             }
             state.press_point = Some(state.cursor);
@@ -683,6 +742,7 @@ impl OverlayState {
     fn new(
         graphics: &Graphics,
         screenshot: &Screenshot,
+        hwnd: Option<HWND>,
         target: ID2D1RenderTarget,
         window_rects: Vec<PixelRect>,
         mode: Mode,
@@ -695,6 +755,7 @@ impl OverlayState {
         Ok(Self {
             graphics,
             screenshot,
+            hwnd,
             window_rects,
             mode,
             cursor,
@@ -719,7 +780,6 @@ impl OverlayState {
             particle_mode: ParticleMode::WhileDragging,
             show_loupe: true,
             show_crosshair: true,
-            snap_to_windows: true,
             close_at: None,
             shutter_on_release: false,
             freeform_path: Vec::new(),
@@ -803,16 +863,14 @@ impl OverlayState {
             let rect = PixelRect::from_edges(start.0, start.1, self.cursor.0, self.cursor.1);
             return rect.intersect(&self.screenshot().bounds);
         }
-        match self.mode {
-            Mode::Screen => Some(self.current_monitor()),
-            Mode::Freeform => None,
-            Mode::Region if !self.snap_to_windows => None,
-            Mode::Region | Mode::Window => self
-                .window_rects
-                .iter()
-                .find(|rect| rect.contains(self.cursor.0, self.cursor.1))
-                .and_then(|rect| rect.intersect(&self.screenshot().bounds)),
-        }
+        hover_highlight(
+            self.mode,
+            self.tool,
+            self.cursor,
+            self.current_monitor(),
+            &self.window_rects,
+            self.screenshot().bounds,
+        )
     }
 
     /// Adds the pointer to the path, skipping moves too small to change the shape.
@@ -912,6 +970,9 @@ impl OverlayState {
 
     fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
+        if self.tool == Tool::Color {
+            self.tool = Tool::Snip;
+        }
         self.paint();
     }
 
@@ -941,7 +1002,28 @@ impl OverlayState {
             .map(|(item, _)| *item)
     }
 
+    fn recreate_target(&mut self) -> Result<()> {
+        let Some(hwnd) = self.hwnd else {
+            return Err(windows::core::Error::empty());
+        };
+        let target: ID2D1RenderTarget = create_target(self.graphics(), hwnd, self.screenshot().bounds)?.cast()?;
+        let bitmap = create_screen_bitmap(&target, self.screenshot())?;
+        let brushes = create_brushes(&target)?;
+        let particle_brush = unsafe { target.CreateSolidColorBrush(&style::TEXT, None)? };
+        self.target = target;
+        self.bitmap = bitmap;
+        self.brushes = brushes;
+        self.particle_brush = particle_brush;
+        Ok(())
+    }
+
     fn paint(&mut self) {
+        if needs_recreate(self.paint_once(), "overlay") && self.recreate_target().is_ok() {
+            let _ = needs_recreate(self.paint_once(), "overlay");
+        }
+    }
+
+    fn paint_once(&mut self) -> Result<()> {
         let target = self.target.clone();
         unsafe {
             target.BeginDraw();
@@ -959,13 +1041,12 @@ impl OverlayState {
             if let Some(particles) = &self.particles {
                 particles.draw(&self.target, &self.particle_brush, &self.graphics().label_format);
             }
-            unsafe {
-                let _ = target.EndDraw(None, None);
-            }
-            return;
+            return unsafe { target.EndDraw(None, None) };
         }
         let highlighted = self.highlighted();
-        if self.dragging && self.mode == Mode::Freeform {
+        if self.tool == Tool::Color {
+            // Color picking shows the desktop unshaded so pixels keep their real colour.
+        } else if self.dragging && self.mode == Mode::Freeform {
             self.draw_shade(None);
             self.draw_freeform_path();
             if let Some(rect) = highlighted {
@@ -978,8 +1059,7 @@ impl OverlayState {
                 self.draw_size_label(rect);
             }
         }
-        let wants_crosshair = matches!(self.mode, Mode::Region | Mode::Freeform) || self.tool == Tool::Color;
-        if self.show_crosshair && wants_crosshair && !self.dragging {
+        if shows_crosshair(self.mode, self.tool, self.dragging, self.show_crosshair) {
             self.draw_crosshair();
         }
         if self.dragging {
@@ -991,12 +1071,10 @@ impl OverlayState {
         if let Some(particles) = &self.particles {
             particles.draw(&self.target, &self.particle_brush, &self.graphics().label_format);
         }
-        if self.show_loupe || self.tool == Tool::Color {
+        if shows_loupe(self.mode, self.tool, self.show_loupe) {
             self.draw_loupe();
         }
-        unsafe {
-            let _ = target.EndDraw(None, None);
-        }
+        unsafe { target.EndDraw(None, None) }
     }
 
     /// The inside of the path shows the desktop at full brightness, like the hole of a region.
@@ -1308,9 +1386,8 @@ impl OverlayState {
             bottom: caption_top + 2.0 + swatch_size,
         };
         let swatch_color = style::rgb(color[0], color[1], color[2], 1.0);
-        if let Ok(swatch_brush) = unsafe { self.target.CreateSolidColorBrush(&swatch_color, None) } {
-            self.rounded(swatch, 2.0, &swatch_brush, Some(&self.brushes.rule));
-        }
+        unsafe { self.brushes.swatch.SetColor(&swatch_color) };
+        self.rounded(swatch, 2.0, &self.brushes.swatch, Some(&self.brushes.rule));
         self.text(&info, swatch.right + 6.0, caption_top, &self.brushes.text);
     }
 
@@ -1518,6 +1595,35 @@ pub fn pass_quit_on(got_message: i32, message: &MSG) {
 }
 
 
+fn hover_highlight(
+    mode: Mode,
+    tool: Tool,
+    cursor: (i32, i32),
+    monitor: PixelRect,
+    window_rects: &[PixelRect],
+    bounds: PixelRect,
+) -> Option<PixelRect> {
+    if tool == Tool::Color {
+        return None;
+    }
+    match mode {
+        Mode::Screen => Some(monitor),
+        Mode::Window => window_rects
+            .iter()
+            .find(|rect| rect.contains(cursor.0, cursor.1))
+            .and_then(|rect| rect.intersect(&bounds)),
+        Mode::Region | Mode::Freeform => None,
+    }
+}
+
+fn shows_crosshair(mode: Mode, tool: Tool, dragging: bool, enabled: bool) -> bool {
+    enabled && !dragging && (matches!(mode, Mode::Region | Mode::Freeform) || tool == Tool::Color)
+}
+
+fn shows_loupe(mode: Mode, tool: Tool, enabled: bool) -> bool {
+    tool == Tool::Color || (enabled && matches!(mode, Mode::Region | Mode::Freeform))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1527,5 +1633,43 @@ mod tests {
         let bounds = bounds_of(&[(10, 20), (50, 5), (30, 90)]).unwrap();
         assert_eq!((bounds.left, bounds.top, bounds.right(), bounds.bottom()), (10, 5, 50, 90));
         assert!(bounds_of(&[]).is_none());
+    }
+
+    #[test]
+    fn only_window_and_screen_modes_highlight_on_hover() {
+        let bounds = PixelRect { left: 0, top: 0, width: 1600, height: 900 };
+        let window = PixelRect { left: 100, top: 100, width: 500, height: 400 };
+        let cursor = (200, 200);
+        assert_eq!(hover_highlight(Mode::Region, Tool::Snip, cursor, bounds, &[window], bounds), None);
+        assert_eq!(hover_highlight(Mode::Region, Tool::Draw, cursor, bounds, &[window], bounds), None);
+        assert_eq!(hover_highlight(Mode::Region, Tool::Record, cursor, bounds, &[window], bounds), None);
+        assert_eq!(hover_highlight(Mode::Freeform, Tool::Snip, cursor, bounds, &[window], bounds), None);
+        assert_eq!(hover_highlight(Mode::Window, Tool::Snip, cursor, bounds, &[window], bounds), Some(window));
+        assert_eq!(hover_highlight(Mode::Screen, Tool::Snip, cursor, bounds, &[window], bounds), Some(bounds));
+        assert_eq!(hover_highlight(Mode::Window, Tool::Color, cursor, bounds, &[window], bounds), None);
+        assert_eq!(hover_highlight(Mode::Screen, Tool::Color, cursor, bounds, &[window], bounds), None);
+    }
+
+    #[test]
+    fn recreate_is_asked_only_on_lost_device() {
+        assert!(!is_lost_device(&Ok(())));
+        assert!(is_lost_device(&Err(windows::core::Error::from_hresult(D2DERR_RECREATE_TARGET))));
+        assert!(!is_lost_device(&Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))));
+    }
+
+    #[test]
+    fn crosshair_and_loupe_match_the_active_mode_and_tool() {
+        for mode in [Mode::Region, Mode::Freeform] {
+            assert!(shows_crosshair(mode, Tool::Snip, false, true));
+            assert!(!shows_crosshair(mode, Tool::Snip, true, true));
+            assert!(shows_loupe(mode, Tool::Snip, true));
+            assert!(!shows_loupe(mode, Tool::Snip, false));
+        }
+        for mode in [Mode::Window, Mode::Screen] {
+            assert!(!shows_crosshair(mode, Tool::Snip, false, true));
+            assert!(!shows_loupe(mode, Tool::Snip, true));
+            assert!(shows_crosshair(mode, Tool::Color, false, true));
+            assert!(shows_loupe(mode, Tool::Color, false));
+        }
     }
 }

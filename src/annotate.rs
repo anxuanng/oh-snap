@@ -11,17 +11,15 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_STROKE_STYLE_PROPERTIES, ID2D1Bitmap,
-    ID2D1RenderTarget, ID2D1StrokeStyle,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
-use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-};
+use windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnLoad,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::core::{Result, w};
+use windows::core::Result;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::capture::PixelRect;
@@ -150,11 +148,13 @@ pub fn pixelate(image: &Image) -> Vec<u8> {
     output
 }
 
-/// Device resources for one render target: the snip and its pixelated copy.
+/// Device resources for one render target: the snip, its pixelated copy, and palette brushes.
 pub struct Canvas {
     pub base: ID2D1Bitmap,
     pub hidden: ID2D1Bitmap,
     round: ID2D1StrokeStyle,
+    brushes: Vec<ID2D1SolidColorBrush>,
+    marker_brushes: Vec<ID2D1SolidColorBrush>,
 }
 
 impl Canvas {
@@ -168,11 +168,28 @@ impl Canvas {
             dashStyle: D2D1_DASH_STYLE_SOLID,
             dashOffset: 0.0,
         };
+        let mut brushes = Vec::with_capacity(COLORS.len());
+        let mut marker_brushes = Vec::with_capacity(COLORS.len());
+        for color in COLORS {
+            brushes.push(unsafe { target.CreateSolidColorBrush(&color, None)? });
+            let marker = D2D1_COLOR_F { a: 0.4, ..color };
+            marker_brushes.push(unsafe { target.CreateSolidColorBrush(&marker, None)? });
+        }
         Ok(Self {
             base: bitmap_from(target, image.width, image.height, &image.bgra)?,
             hidden: bitmap_from(target, image.width, image.height, hidden_pixels)?,
             round: unsafe { graphics.d2d.CreateStrokeStyle(&round_properties, None)? },
+            brushes,
+            marker_brushes,
         })
+    }
+
+    pub fn brush(&self, color: usize) -> &ID2D1SolidColorBrush {
+        &self.brushes[color.min(self.brushes.len() - 1)]
+    }
+
+    pub fn marker_brush(&self, color: usize) -> &ID2D1SolidColorBrush {
+        &self.marker_brushes[color.min(self.marker_brushes.len() - 1)]
     }
 }
 
@@ -204,12 +221,9 @@ pub fn draw_scene(graphics: &Graphics, target: &ID2D1RenderTarget, canvas: &Canv
 }
 
 pub fn draw_annotation(graphics: &Graphics, target: &ID2D1RenderTarget, canvas: &Canvas, annotation: &Annotation) {
-    let brush_for = |color: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&color, None) };
     match annotation {
         Annotation::Arrow { from, to, color, width } => {
-            let Ok(brush) = brush_for(COLORS[*color]) else {
-                return;
-            };
+            let brush = canvas.brush(*color);
             let length = ((to.0 - from.0).powi(2) + (to.1 - from.1).powi(2)).sqrt();
             if length < 1.0 {
                 return;
@@ -223,7 +237,7 @@ pub fn draw_annotation(graphics: &Graphics, target: &ID2D1RenderTarget, canvas: 
                 target.DrawLine(
                     Vector2 { X: from.0, Y: from.1 },
                     Vector2 { X: head_base.0 + direction.0, Y: head_base.1 + direction.1 },
-                    &brush,
+                    brush,
                     *width,
                     &canvas.round,
                 );
@@ -234,44 +248,35 @@ pub fn draw_annotation(graphics: &Graphics, target: &ID2D1RenderTarget, canvas: 
                 (head_base.0 - normal.0 * head_half_width, head_base.1 - normal.1 * head_half_width),
             ];
             if let Ok(geometry) = path(graphics, &head, true) {
-                unsafe { target.FillGeometry(&geometry, &brush, None) };
+                unsafe { target.FillGeometry(&geometry, brush, None) };
             }
         }
         Annotation::Box { rect, color, width } => {
-            let Ok(brush) = brush_for(COLORS[*color]) else {
-                return;
-            };
+            let brush = canvas.brush(*color);
             let shape = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT {
                 rect: *rect,
                 radiusX: width * 1.5,
                 radiusY: width * 1.5,
             };
-            unsafe { target.DrawRoundedRectangle(&shape, &brush, *width, None) };
+            unsafe { target.DrawRoundedRectangle(&shape, brush, *width, None) };
         }
         Annotation::Stroke { points, color, width, marker } => {
-            let mut color_value = COLORS[*color];
-            let mut stroke_width = *width;
-            if *marker {
-                color_value.a = 0.4;
-                stroke_width = width * 5.0;
-            }
-            let Ok(brush) = brush_for(color_value) else {
-                return;
+            let (brush, stroke_width) = if *marker {
+                (canvas.marker_brush(*color), width * 5.0)
+            } else {
+                (canvas.brush(*color), *width)
             };
             if points.len() == 1 {
                 let point = Vector2 { X: points[0].0, Y: points[0].1 };
-                unsafe { target.DrawLine(point, point, &brush, stroke_width, &canvas.round) };
+                unsafe { target.DrawLine(point, point, brush, stroke_width, &canvas.round) };
                 return;
             }
             if let Ok(geometry) = path(graphics, points, false) {
-                unsafe { target.DrawGeometry(&geometry, &brush, stroke_width, &canvas.round) };
+                unsafe { target.DrawGeometry(&geometry, brush, stroke_width, &canvas.round) };
             }
         }
         Annotation::Text { at, text, color, size } => {
-            let Ok(brush) = brush_for(COLORS[*color]) else {
-                return;
-            };
-            draw_text(graphics, target, text, *at, *size, &brush);
+            draw_text(graphics, target, text, *at, *size, canvas.brush(*color));
         }
         Annotation::Hide { rect } => unsafe {
             target.DrawBitmap(
@@ -292,20 +297,9 @@ pub fn draw_text(
     text: &str,
     at: Point,
     size: f32,
-    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    brush: &ID2D1SolidColorBrush,
 ) {
-    let format = unsafe {
-        graphics.dwrite.CreateTextFormat(
-            w!("Segoe UI"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size,
-            w!("en-us"),
-        )
-    };
-    let Ok(format) = format else {
+    let Ok(format) = graphics.annotation_text_format(size) else {
         return;
     };
     let utf16: Vec<u16> = text.encode_utf16().collect();

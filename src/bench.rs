@@ -96,7 +96,6 @@ fn overlay_round(capturer: &mut Capturer, graphics: &Graphics) -> Result<Option<
         particles: crate::settings::ParticleMode::Off,
         show_loupe: true,
         show_crosshair: true,
-        snap_to_windows: true,
         extra_tools: true,
         start_tool: crate::overlay::Tool::Snip,
         shutter_on_release: false,

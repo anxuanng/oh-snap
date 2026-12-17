@@ -84,6 +84,7 @@ struct Editor {
     target: ID2D1RenderTarget,
     /// Set for a real window; the offscreen preview has none.
     window_target: Option<ID2D1HwndRenderTarget>,
+    brushes: Brushes,
     canvas: Canvas,
     image: Image,
     hidden_pixels: Vec<u8>,
@@ -158,6 +159,7 @@ pub fn open(graphics: &Graphics, image: Image, path: Option<PathBuf>, standalone
     let target: ID2D1RenderTarget = window_target.cast()?;
     let hidden_pixels = annotate::pixelate(&image);
     let canvas = Canvas::new(graphics, &target, &image, &hidden_pixels)?;
+    let brushes = Brushes::new(&target)?;
     unfinished.finished();
     let unit = annotate::unit_for(&image);
     let editor = Box::new(Editor {
@@ -165,6 +167,7 @@ pub fn open(graphics: &Graphics, image: Image, path: Option<PathBuf>, standalone
         hwnd,
         target,
         window_target: Some(window_target),
+        brushes,
         canvas,
         image,
         hidden_pixels,
@@ -834,27 +837,43 @@ impl Editor {
         }
     }
 
+    fn recreate_target(&mut self) -> Result<()> {
+        if self.hwnd.is_invalid() {
+            return Err(windows::core::Error::empty());
+        }
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f32;
+        let window_target = create_target(self.graphics(), self.hwnd, dpi)?;
+        let target: ID2D1RenderTarget = window_target.cast()?;
+        let canvas = Canvas::new(self.graphics(), &target, &self.image, &self.hidden_pixels)?;
+        let brushes = Brushes::new(&target)?;
+        self.target = target;
+        self.window_target = Some(window_target);
+        self.canvas = canvas;
+        self.brushes = brushes;
+        Ok(())
+    }
+
     fn paint(&mut self) {
+        if crate::overlay::needs_recreate(self.paint_once(), "editor") && self.recreate_target().is_ok() {
+            let _ = crate::overlay::needs_recreate(self.paint_once(), "editor");
+        }
+    }
+
+    fn paint_once(&mut self) -> Result<()> {
         let target = self.target();
-        let brushes = match Brushes::new(&target) {
-            Ok(brushes) => brushes,
-            Err(_) => return,
-        };
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&style::INK));
         }
-        self.draw_canvas(&target, &brushes);
+        self.draw_canvas(&target, &self.brushes);
         let mut controls = Vec::new();
-        self.draw_toolbar(&target, &brushes, &mut controls);
-        self.draw_status(&target, &brushes);
+        self.draw_toolbar(&target, &self.brushes, &mut controls);
+        self.draw_status(&target, &self.brushes);
         if self.menu_open {
-            self.draw_addons_menu(&target, &brushes, &mut controls);
+            self.draw_addons_menu(&target, &self.brushes, &mut controls);
         }
         self.controls = controls;
-        unsafe {
-            let _ = target.EndDraw(None, None);
-        }
+        unsafe { target.EndDraw(None, None) }
     }
 
     fn draw_canvas(&self, target: &ID2D1RenderTarget, brushes: &Brushes) {
@@ -889,9 +908,7 @@ impl Editor {
         if let Some(entry) = &self.text_entry {
             let size = annotate::text_size(self.stroke_width());
             let shown = format!("{}▏", entry.text);
-            if let Ok(brush) = unsafe { target.CreateSolidColorBrush(&COLORS[self.color], None) } {
-                annotate::draw_text(self.graphics(), target, &shown, entry.at, size, &brush);
-            }
+            annotate::draw_text(self.graphics(), target, &shown, entry.at, size, self.canvas.brush(self.color));
         }
         unsafe { target.SetTransform(&Matrix3x2::identity()) };
     }
@@ -923,7 +940,7 @@ impl Editor {
         }
 
         left += 14.0;
-        for (index, color) in COLORS.iter().enumerate() {
+        for index in 0..COLORS.len() {
             let rect = D2D_RECT_F {
                 left,
                 top: 12.0,
@@ -936,11 +953,9 @@ impl Editor {
                     let ring = D2D1_ELLIPSE { point: center, radiusX: 10.5, radiusY: 10.5 };
                     target.DrawEllipse(&ring, &brushes.text, 1.5, None);
                 }
-                if let Ok(fill) = target.CreateSolidColorBrush(color, None) {
-                    let dot = D2D1_ELLIPSE { point: center, radiusX: 7.0, radiusY: 7.0 };
-                    target.FillEllipse(&dot, &fill);
-                    target.DrawEllipse(&dot, &brushes.rule, 1.0, None);
-                }
+                let dot = D2D1_ELLIPSE { point: center, radiusX: 7.0, radiusY: 7.0 };
+                target.FillEllipse(&dot, self.canvas.brush(index));
+                target.DrawEllipse(&dot, &brushes.rule, 1.0, None);
             }
             controls.push((Control::Color(index), rect));
             left = rect.right + 2.0;
@@ -1208,12 +1223,14 @@ pub fn render_offscreen(graphics: &Graphics, image: Image, scene: EditorScene) -
     let target: ID2D1RenderTarget = unsafe { graphics.d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)? }.cast()?;
     let hidden_pixels = annotate::pixelate(&image);
     let canvas = Canvas::new(graphics, &target, &image, &hidden_pixels)?;
+    let brushes = Brushes::new(&target)?;
     let unit = annotate::unit_for(&image);
     let mut editor = Editor {
         graphics,
         hwnd: HWND(std::ptr::null_mut()),
         target,
         window_target: None,
+        brushes,
         canvas,
         image,
         hidden_pixels,

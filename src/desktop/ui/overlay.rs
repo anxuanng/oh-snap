@@ -44,7 +44,6 @@ pub enum Key {
 pub struct OverlayOptions {
     /// Draw, video, text and colour next to the four modes.
     pub extra_tools: bool,
-    pub snap_to_windows: bool,
     pub show_loupe: bool,
     pub show_crosshair: bool,
 }
@@ -262,7 +261,7 @@ impl OverlayState {
     /// The window or screen the click would take, in global pixels.
     pub fn highlight(&self) -> Option<Area> {
         match self.mode {
-            Mode::Window if self.options.snap_to_windows => self
+            Mode::Window => self
                 .windows
                 .iter()
                 .find(|window| {
@@ -484,7 +483,8 @@ impl OverlayState {
             let points: Vec<(f32, f32)> = self.outline.iter().map(|&point| self.to_local(index, point)).collect();
             canvas::polyline(pixmap, &points, theme::accent(), 2.0 * scale);
         }
-        if self.options.show_crosshair && self.tool != Tool::Color && cursor_here {
+        let wants_crosshair = matches!(self.mode, Mode::Region | Mode::Freeform);
+        if self.options.show_crosshair && wants_crosshair && self.tool != Tool::Color && self.drag.is_none() && cursor_here {
             canvas::line(pixmap, (0.0, cursor_y + 0.5), (width, cursor_y + 0.5), theme::crosshair(), 1.0);
             canvas::line(pixmap, (cursor_x + 0.5, 0.0), (cursor_x + 0.5, height), theme::crosshair(), 1.0);
         }
@@ -650,7 +650,7 @@ mod tests {
     use crate::desktop::ui::testing;
 
     fn options() -> OverlayOptions {
-        OverlayOptions { extra_tools: true, snap_to_windows: true, show_loupe: true, show_crosshair: true }
+        OverlayOptions { extra_tools: true, show_loupe: true, show_crosshair: true }
     }
 
     fn state(mode: Mode, tool: Tool) -> OverlayState {

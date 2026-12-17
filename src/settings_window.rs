@@ -49,7 +49,6 @@ enum Field {
     DefaultMode,
     Delay,
     ConfirmBeforeSave,
-    SnapToWindows,
     Loupe,
     Crosshair,
     Particles,
@@ -155,7 +154,6 @@ fn columns(settings: &Settings) -> [Vec<Section>; 2] {
                 row(Field::DefaultMode, icons::REGION, "Default mode", mode_choice),
                 row(Field::Delay, icons::TIMER, "Delay", delay_choice),
                 row(Field::ConfirmBeforeSave, icons::QUESTION, "Ask before saving", on_off(settings.confirm_before_save)),
-                row(Field::SnapToWindows, icons::WINDOW, "Snap to windows", on_off(settings.snap_to_windows)),
                 row(Field::Loupe, icons::SEARCH, "Loupe", on_off(settings.show_loupe)),
                 row(Field::Crosshair, icons::PLUS, "Crosshair", on_off(settings.show_crosshair)),
             ],
@@ -246,10 +244,33 @@ struct Hit {
     option: usize,
 }
 
+struct SettingsBrushes {
+    text: ID2D1SolidColorBrush,
+    dim: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    accent_soft: ID2D1SolidColorBrush,
+    hover: ID2D1SolidColorBrush,
+}
+
+impl SettingsBrushes {
+    fn new(target: &ID2D1RenderTarget) -> Result<Self> {
+        let brush = |color: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&color, None) };
+        Ok(Self {
+            text: brush(style::TEXT)?,
+            dim: brush(style::TEXT_DIM)?,
+            accent: brush(style::ACCENT)?,
+            accent_soft: brush(style::ACCENT_SOFT)?,
+            hover: brush(style::HOVER)?,
+        })
+    }
+}
+
 struct SettingsWindow {
     graphics: *const Graphics,
     hwnd: HWND,
+    dpi: f32,
     target: ID2D1RenderTarget,
+    brushes: SettingsBrushes,
     settings: Settings,
     pointer: (f32, f32),
     hits: Vec<(Hit, D2D_RECT_F)>,
@@ -335,11 +356,15 @@ pub fn open(graphics: &Graphics, standalone: bool) -> Result<()> {
         );
     }
     dark_frame(hwnd, graphics);
-    let target = create_target(graphics, hwnd, scale * 96.0)?;
+    let target_dpi = scale * 96.0;
+    let target = create_target(graphics, hwnd, target_dpi)?;
+    let brushes = SettingsBrushes::new(&target)?;
     let window = Box::new(SettingsWindow {
         graphics,
         hwnd,
+        dpi: target_dpi,
         target,
+        brushes,
         settings,
         pointer: (-1.0, -1.0),
         hits: Vec::new(),
@@ -514,7 +539,6 @@ impl SettingsWindow {
             Field::DefaultMode => settings.default_mode = [Mode::Region, Mode::Window, Mode::Screen, Mode::Freeform][hit.option],
             Field::Delay => settings.delay_seconds = DELAY_CHOICES[hit.option],
             Field::ConfirmBeforeSave => settings.confirm_before_save = on,
-            Field::SnapToWindows => settings.snap_to_windows = on,
             Field::Loupe => settings.show_loupe = on,
             Field::Crosshair => settings.show_crosshair = on,
             Field::Particles => {
@@ -569,26 +593,32 @@ impl SettingsWindow {
         }
     }
 
+    fn recreate_target(&mut self) -> Result<()> {
+        if self.hwnd.is_invalid() {
+            return Err(windows::core::Error::empty());
+        }
+        let target = create_target(self.graphics(), self.hwnd, self.dpi)?;
+        let brushes = SettingsBrushes::new(&target)?;
+        self.target = target;
+        self.brushes = brushes;
+        Ok(())
+    }
+
     fn paint(&mut self) {
+        if crate::overlay::needs_recreate(self.paint_once(), "settings") && self.recreate_target().is_ok() {
+            let _ = crate::overlay::needs_recreate(self.paint_once(), "settings");
+        }
+    }
+
+    fn paint_once(&mut self) -> Result<()> {
         let target = self.target.clone();
-        let brush = |color: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&color, None) };
-        let (Ok(text), Ok(dim), Ok(accent), Ok(accent_soft), Ok(hover)) = (
-            brush(style::TEXT),
-            brush(style::TEXT_DIM),
-            brush(style::ACCENT),
-            brush(style::ACCENT_SOFT),
-            brush(style::HOVER),
-        ) else {
-            return;
-        };
-        let brushes = RowBrushes { text: &text, dim: &dim, accent: &accent, accent_soft: &accent_soft, hover: &hover };
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&style::INK));
         }
         let spark = D2D_RECT_F { left: PADDING - 8.0, top: 18.0, right: PADDING + 22.0, bottom: 54.0 };
-        self.graphics().draw_spark(&target, spark, &accent);
-        self.label(&target, "settings", PADDING + 28.0, 27.0, 400.0, &text);
+        self.graphics().draw_spark(&target, spark, &self.brushes.accent);
+        self.label(&target, "settings", PADDING + 28.0, 27.0, 400.0, &self.brushes.text);
 
         let hovered = self.hit_at(self.pointer);
         let column_width = (WIDTH - 2.0 * PADDING - COLUMN_GAP) / 2.0;
@@ -598,27 +628,24 @@ impl SettingsWindow {
             let mut top = TITLE_HEIGHT;
             for section in sections {
                 let icon_area = D2D_RECT_F { left: left - 2.0, top: top + 10.0, right: left + 20.0, bottom: top + 34.0 };
-                self.graphics().draw_icon(&target, section.icon, icon_area, &accent);
-                self.label(&target, section.title, left + ICON_SLOT, top + 14.0, left + column_width, &accent);
+                self.graphics().draw_icon(&target, section.icon, icon_area, &self.brushes.accent);
+                self.label(&target, section.title, left + ICON_SLOT, top + 14.0, left + column_width, &self.brushes.accent);
                 top += SECTION_HEIGHT;
                 for row in &section.rows {
-                    self.draw_row(&target, &brushes, row, left, top, column_width, hovered, &mut hits);
+                    self.draw_row(&target, row, left, top, column_width, hovered, &mut hits);
                     top += ROW_HEIGHT;
                 }
                 top += SECTION_GAP;
             }
         }
         self.hits = hits;
-        unsafe {
-            let _ = target.EndDraw(None, None);
-        }
+        unsafe { target.EndDraw(None, None) }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_row(
         &self,
         target: &ID2D1RenderTarget,
-        brushes: &RowBrushes,
         row: &Row,
         left: f32,
         top: f32,
@@ -629,8 +656,8 @@ impl SettingsWindow {
         let (_, text_height) = self.graphics().measure(row.label);
         let text_top = top + (ROW_HEIGHT - text_height) / 2.0;
         let icon_area = D2D_RECT_F { left: left - 2.0, top, right: left + 20.0, bottom: top + ROW_HEIGHT };
-        self.graphics().draw_icon(target, row.icon, icon_area, brushes.dim);
-        self.label(target, row.label, left + ICON_SLOT, text_top, left + LABEL_WIDTH, brushes.text);
+        self.graphics().draw_icon(target, row.icon, icon_area, &self.brushes.dim);
+        self.label(target, row.label, left + ICON_SLOT, text_top, left + LABEL_WIDTH, &self.brushes.text);
 
         // Buttons are laid out from the right edge so every row lines up on the right.
         let mut right = left + width;
@@ -650,22 +677,22 @@ impl SettingsWindow {
             let hit = Hit { field: row.field, option: index };
             let selected = row.selected == Some(index);
             if selected || hovered == Some(hit) {
-                let fill = if selected { brushes.accent_soft } else { brushes.hover };
+                let fill = if selected { &self.brushes.accent_soft } else { &self.brushes.hover };
                 let shape = D2D1_ROUNDED_RECT { rect: button, radiusX: 4.0, radiusY: 4.0 };
                 unsafe { target.FillRoundedRectangle(&shape, fill) };
             }
-            let brush = if selected { brushes.accent } else { brushes.text };
+            let brush = if selected { &self.brushes.accent } else { &self.brushes.text };
             self.label(target, option, button.left + 10.0, text_top, button.right, brush);
             hits.push((hit, button));
         }
 
         if row.field == Field::CheckForUpdates {
             let version = format!("v{}", crate::updater::CURRENT_VERSION);
-            self.label(target, &version, left + LABEL_WIDTH, text_top, right - 8.0, brushes.dim);
+            self.label(target, &version, left + LABEL_WIDTH, text_top, right - 8.0, &self.brushes.dim);
         }
         if row.field == Field::Folder {
             let folder = self.settings.save_folder().display().to_string();
-            self.label(target, &folder, left + LABEL_WIDTH, text_top, right - 8.0, brushes.dim);
+            self.label(target, &folder, left + LABEL_WIDTH, text_top, right - 8.0, &self.brushes.dim);
         }
     }
 
@@ -688,14 +715,6 @@ impl SettingsWindow {
             );
         }
     }
-}
-
-struct RowBrushes<'a> {
-    text: &'a ID2D1SolidColorBrush,
-    dim: &'a ID2D1SolidColorBrush,
-    accent: &'a ID2D1SolidColorBrush,
-    accent_soft: &'a ID2D1SolidColorBrush,
-    hover: &'a ID2D1SolidColorBrush,
 }
 
 /// The standard Windows folder picker.
@@ -734,10 +753,13 @@ pub fn render_offscreen(graphics: &Graphics, settings: Settings, pointer: (f32, 
         minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
     };
     let target: ID2D1RenderTarget = unsafe { graphics.d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)? }.cast()?;
+    let brushes = SettingsBrushes::new(&target)?;
     let mut window = SettingsWindow {
         graphics,
         hwnd: HWND(std::ptr::null_mut()),
+        dpi: 96.0,
         target,
+        brushes,
         settings,
         pointer: (-1.0, -1.0),
         hits: Vec::new(),
@@ -781,10 +803,10 @@ mod tests {
     }
 
     #[test]
-    fn both_columns_have_twelve_rows() {
+    fn columns_hold_every_setting_row() {
         let [left, right] = columns(&Settings::default());
         let rows = |sections: &[Section]| sections.iter().map(|section| section.rows.len()).sum::<usize>();
-        assert_eq!(rows(&left), 12);
+        assert_eq!(rows(&left), 11);
         assert_eq!(rows(&right), 12);
     }
 }

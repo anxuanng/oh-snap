@@ -221,9 +221,13 @@ enum Ending {
 struct MarkupWindow {
     graphics: *const Graphics,
     screenshot: *const Screenshot,
+    hwnd: HWND,
+    image: *const Image,
+    hidden_pixels: *const [u8],
     target: ID2D1RenderTarget,
     desktop: ID2D1Bitmap,
     canvas: Canvas,
+    brushes: Brushes,
     image_size: (u32, u32),
     area: PixelRect,
     session: Session,
@@ -343,12 +347,17 @@ fn open_state(
     let target: ID2D1RenderTarget = crate::overlay::create_target(graphics, hwnd, screenshot.bounds)?.cast()?;
     let desktop = crate::overlay::create_screen_bitmap(&target, screenshot)?;
     let canvas = Canvas::new(graphics, &target, image, hidden_pixels)?;
+    let brushes = create_brushes(&target)?;
     Ok(MarkupWindow {
         graphics,
         screenshot,
+        hwnd,
+        image,
+        hidden_pixels,
         target,
         desktop,
         canvas,
+        brushes,
         image_size: (image.width, image.height),
         area,
         session: Session::new(image),
@@ -514,9 +523,50 @@ impl MarkupWindow {
         self.paint();
     }
 
+    fn recreate_target(&mut self) -> Result<()> {
+        let target: ID2D1RenderTarget = crate::overlay::create_target(self.graphics(), self.hwnd, self.screenshot().bounds)?.cast()?;
+        let desktop = crate::overlay::create_screen_bitmap(&target, self.screenshot())?;
+        let image = unsafe { &*self.image };
+        let hidden_pixels = unsafe { &*self.hidden_pixels };
+        let canvas = Canvas::new(self.graphics(), &target, image, hidden_pixels)?;
+        let brushes = create_brushes(&target)?;
+        self.target = target;
+        self.desktop = desktop;
+        self.canvas = canvas;
+        self.brushes = brushes;
+        Ok(())
+    }
+
     fn paint(&mut self) {
-        let controls = draw(self.graphics(), &self.target, &self.desktop, &self.canvas, self.image_size, self.screenshot(), self.area, &self.session, self.pointer);
+        let (controls, end) = draw(
+            self.graphics(),
+            &self.target,
+            &self.desktop,
+            &self.canvas,
+            &self.brushes,
+            self.image_size,
+            self.screenshot(),
+            self.area,
+            &self.session,
+            self.pointer,
+        );
         self.controls = controls;
+        if crate::overlay::needs_recreate(end, "markup") && self.recreate_target().is_ok() {
+            let (controls, end) = draw(
+                self.graphics(),
+                &self.target,
+                &self.desktop,
+                &self.canvas,
+                &self.brushes,
+                self.image_size,
+                self.screenshot(),
+                self.area,
+                &self.session,
+                self.pointer,
+            );
+            self.controls = controls;
+            let _ = crate::overlay::needs_recreate(end, "markup");
+        }
     }
 }
 
@@ -566,22 +616,20 @@ fn create_brushes(target: &ID2D1RenderTarget) -> Result<Brushes> {
     })
 }
 
-/// Draws one frame and returns where the bar's controls ended up.
+/// Draws one frame and returns where the bar's controls ended up plus the `EndDraw` result.
 #[allow(clippy::too_many_arguments)]
 fn draw(
     graphics: &Graphics,
     target: &ID2D1RenderTarget,
     desktop: &ID2D1Bitmap,
     canvas: &Canvas,
+    brushes: &Brushes,
     image_size: (u32, u32),
     screenshot: &Screenshot,
     area: PixelRect,
     session: &Session,
     pointer: (f32, f32),
-) -> Vec<(Control, D2D_RECT_F)> {
-    let Ok(brushes) = create_brushes(target) else {
-        return Vec::new();
-    };
+) -> (Vec<(Control, D2D_RECT_F)>, Result<()>) {
     let identity = Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 };
     let origin = area_origin(screenshot, area);
     let width = screenshot.bounds.width as f32;
@@ -617,9 +665,7 @@ fn draw(
     if let Some(entry) = &session.entry {
         let size = annotate::text_size(session.stroke_width);
         let shown = format!("{}|", entry.text);
-        if let Ok(brush) = unsafe { target.CreateSolidColorBrush(&COLORS[session.color], None) } {
-            annotate::draw_text(graphics, target, &shown, entry.at, size, &brush);
-        }
+        annotate::draw_text(graphics, target, &shown, entry.at, size, canvas.brush(session.color));
     }
     unsafe {
         target.SetTransform(&identity);
@@ -627,16 +673,16 @@ fn draw(
         let edge = D2D_RECT_F { left: hole.left - 0.5, top: hole.top - 0.5, right: hole.right + 0.5, bottom: hole.bottom + 0.5 };
         target.DrawRectangle(&edge, &brushes.accent, 1.0, None);
     }
-    let controls = draw_bar(graphics, target, &brushes, screenshot, area, session, pointer);
-    unsafe {
-        let _ = target.EndDraw(None, None);
-    }
-    controls
+    let controls = draw_bar(graphics, target, canvas, brushes, screenshot, area, session, pointer);
+    let end = unsafe { target.EndDraw(None, None) };
+    (controls, end)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_bar(
     graphics: &Graphics,
     target: &ID2D1RenderTarget,
+    canvas: &Canvas,
     brushes: &Brushes,
     screenshot: &Screenshot,
     area: PixelRect,
@@ -705,14 +751,12 @@ fn draw_bar(
     draw_button(Control::Cancel, crate::icons::CANCEL, CANCEL_KEY, CANCEL_NAME, false, &mut cursor);
 
     let middle = top + BAR_HEIGHT / 2.0;
-    for (index, color) in COLORS.iter().enumerate() {
+    for index in 0..COLORS.len() {
         let center = swatches_left + SWATCH_SLOT * (index as f32 + 0.5);
         let dot = D2D1_ELLIPSE { point: Vector2 { X: center, Y: middle }, radiusX: 7.0, radiusY: 7.0 };
-        if let Ok(fill) = unsafe { target.CreateSolidColorBrush(color, None) } {
-            unsafe {
-                target.FillEllipse(&dot, &fill);
-                target.DrawEllipse(&dot, &brushes.rule, 1.0, None);
-            }
+        unsafe {
+            target.FillEllipse(&dot, canvas.brush(index));
+            target.DrawEllipse(&dot, &brushes.rule, 1.0, None);
         }
         if session.color == index {
             let ring = D2D1_ELLIPSE { radiusX: 10.0, radiusY: 10.0, ..dot };
@@ -785,7 +829,9 @@ pub fn render_offscreen(graphics: &Graphics, screenshot: &Screenshot, area: Pixe
     let target = unsafe { graphics.d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)? };
     let desktop = crate::overlay::create_screen_bitmap(&target, screenshot)?;
     let canvas = Canvas::new(graphics, &target, &image, &hidden_pixels)?;
-    draw(graphics, &target, &desktop, &canvas, (image.width, image.height), screenshot, area, &session, (-1.0, -1.0));
+    let brushes = create_brushes(&target)?;
+    let (_, end) = draw(graphics, &target, &desktop, &canvas, &brushes, (image.width, image.height), screenshot, area, &session, (-1.0, -1.0));
+    end?;
     let stride = width * 4;
     let mut pixels = vec![0u8; (stride * height) as usize];
     unsafe { bitmap.CopyPixels(std::ptr::null(), stride, &mut pixels)? };

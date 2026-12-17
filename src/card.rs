@@ -83,9 +83,40 @@ pub enum CardMessage {
     Notice { title: String, detail: String },
 }
 
+struct CardBrushes {
+    ink: ID2D1SolidColorBrush,
+    rule: ID2D1SolidColorBrush,
+    text: ID2D1SolidColorBrush,
+    dim: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+    hover: ID2D1SolidColorBrush,
+    failure: ID2D1SolidColorBrush,
+    swatch: ID2D1SolidColorBrush,
+}
+
+impl CardBrushes {
+    fn new(target: &ID2D1RenderTarget) -> Result<Self> {
+        let brush = |color: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&color, None) };
+        Ok(Self {
+            ink: brush(style::INK)?,
+            rule: brush(style::RULE)?,
+            text: brush(style::TEXT)?,
+            dim: brush(style::TEXT_DIM)?,
+            accent: brush(style::ACCENT)?,
+            hover: brush(style::HOVER)?,
+            failure: brush(style::FAILURE)?,
+            swatch: brush(style::INK)?,
+        })
+    }
+}
+
 struct CardState {
     graphics: *const Graphics,
+    hwnd: Option<HWND>,
+    pixel_size: (i32, i32),
+    dpi: f32,
     target: ID2D1RenderTarget,
+    brushes: CardBrushes,
     thumbnail: Option<ID2D1Bitmap>,
     /// A copy of the snip for the right-click menu.
     image: Option<Image>,
@@ -181,6 +212,7 @@ pub fn show(graphics: &Graphics, image: Option<&Image>, message: CardMessage, ne
 
     let unfinished = crate::overlay::UnfinishedWindow::new(hwnd);
     let target = create_target(graphics, hwnd, pixel_width, pixel_height, dpi_x as f32)?;
+    let brushes = CardBrushes::new(&target)?;
     let thumbnail = match image {
         Some(image) => Some(create_thumbnail(&target, image)?),
         None => None,
@@ -188,7 +220,11 @@ pub fn show(graphics: &Graphics, image: Option<&Image>, message: CardMessage, ne
     unfinished.finished();
     let mut state = Box::new(CardState {
         graphics,
+        hwnd: Some(hwnd),
+        pixel_size: (pixel_width, pixel_height),
+        dpi: dpi_x as f32,
         target,
+        brushes,
         thumbnail,
         image: image.map(|image| Image {
             width: image.width,
@@ -572,19 +608,30 @@ impl CardState {
         }
     }
 
-    fn paint(&mut self) {
-        let target = self.target.clone();
-        let brush = |color: D2D1_COLOR_F| unsafe { target.CreateSolidColorBrush(&color, None) };
-        let (Ok(rule), Ok(text), Ok(dim), Ok(accent), Ok(hover)) = (
-            brush(style::RULE),
-            brush(style::TEXT),
-            brush(style::TEXT_DIM),
-            brush(style::ACCENT),
-            brush(style::HOVER),
-        ) else {
-            return;
+    fn recreate_target(&mut self) -> Result<()> {
+        let Some(hwnd) = self.hwnd else {
+            return Err(windows::core::Error::empty());
         };
-        let failure = brush(style::FAILURE).ok();
+        let target = create_target(self.graphics(), hwnd, self.pixel_size.0, self.pixel_size.1, self.dpi)?;
+        let brushes = CardBrushes::new(&target)?;
+        let thumbnail = match &self.image {
+            Some(image) => Some(create_thumbnail(&target, image)?),
+            None => None,
+        };
+        self.target = target;
+        self.brushes = brushes;
+        self.thumbnail = thumbnail;
+        Ok(())
+    }
+
+    fn paint(&mut self) {
+        if crate::overlay::needs_recreate(self.paint_once(), "card") && self.recreate_target().is_ok() {
+            let _ = crate::overlay::needs_recreate(self.paint_once(), "card");
+        }
+    }
+
+    fn paint_once(&mut self) -> Result<()> {
+        let target = self.target.clone();
         let (width, height) = self.size;
         unsafe {
             target.BeginDraw();
@@ -594,7 +641,7 @@ impl CardState {
                 radiusX: 8.0,
                 radiusY: 8.0,
             };
-            target.DrawRoundedRectangle(&edge, &rule, 1.0, None);
+            target.DrawRoundedRectangle(&edge, &self.brushes.rule, 1.0, None);
         }
 
         let mut line_top = PADDING;
@@ -607,7 +654,7 @@ impl CardState {
                     right: frame.right + 0.5,
                     bottom: frame.bottom + 0.5,
                 };
-                target.DrawRectangle(&outline, &rule, 1.0, None);
+                target.DrawRectangle(&outline, &self.brushes.rule, 1.0, None);
             }
             line_top = frame.bottom + PADDING;
         }
@@ -634,8 +681,8 @@ impl CardState {
                     _ => headline.to_string(),
                 };
                 let headline = headline.as_str();
-                draw_mark(&target, Mark::Check, PADDING, line_top, &accent);
-                self.text(&target, headline, PADDING + 16.0, line_top, &text);
+                draw_mark(&target, Mark::Check, PADDING, line_top, &self.brushes.accent);
+                self.text(&target, headline, PADDING + 16.0, line_top, &self.brushes.text);
                 if let Some(path) = path {
                     let file_name = path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
                     let mut right = width - PADDING;
@@ -656,36 +703,34 @@ impl CardState {
                         };
                         if self.hovered_action == Some(action) {
                             let shape = D2D1_ROUNDED_RECT { rect: button, radiusX: 4.0, radiusY: 4.0 };
-                            unsafe { target.FillRoundedRectangle(&shape, &hover) };
+                            unsafe { target.FillRoundedRectangle(&shape, &self.brushes.hover) };
                         }
                         let icon_area = D2D_RECT_F { left: button.left + 3.0, top: button.top, right: button.left + 21.0, bottom: button.bottom };
-                        self.graphics().draw_icon(&target, icon, icon_area, &accent);
-                        self.text(&target, label, button.left + 6.0 + 18.0, line_top, &accent);
+                        self.graphics().draw_icon(&target, icon, icon_area, &self.brushes.accent);
+                        self.text(&target, label, button.left + 6.0 + 18.0, line_top, &self.brushes.accent);
                         buttons.push((action, button));
                         right = button.left - 2.0;
                     }
-                    self.text(&target, &file_name, PADDING + 16.0, line_top + LINE_HEIGHT, &dim);
+                    self.text(&target, &file_name, PADDING + 16.0, line_top + LINE_HEIGHT, &self.brushes.dim);
                 }
             }
             CardMessage::Failed(reason) => {
-                let mark_brush = failure.as_ref().unwrap_or(&accent);
-                draw_mark(&target, Mark::Cross, PADDING, line_top, mark_brush);
-                self.text(&target, "snip failed", PADDING + 16.0, line_top, &text);
-                self.text(&target, reason, PADDING + 16.0, line_top + LINE_HEIGHT, &dim);
+                draw_mark(&target, Mark::Cross, PADDING, line_top, &self.brushes.failure);
+                self.text(&target, "snip failed", PADDING + 16.0, line_top, &self.brushes.text);
+                self.text(&target, reason, PADDING + 16.0, line_top + LINE_HEIGHT, &self.brushes.dim);
             }
             CardMessage::Crashed(crash) => {
-                let mark_brush = failure.as_ref().unwrap_or(&accent);
-                draw_mark(&target, Mark::Cross, PADDING, line_top, mark_brush);
-                self.text(&target, "oh-snap crashed, click to report", PADDING + 16.0, line_top, &text);
+                draw_mark(&target, Mark::Cross, PADDING, line_top, &self.brushes.failure);
+                self.text(&target, "oh-snap crashed, click to report", PADDING + 16.0, line_top, &self.brushes.text);
                 // The address at the end is the part worth reading; the card is narrow.
                 let detail = crash.strip_prefix("exception ").unwrap_or(crash);
-                self.text(&target, detail, PADDING + 16.0, line_top + LINE_HEIGHT, &dim);
+                self.text(&target, detail, PADDING + 16.0, line_top + LINE_HEIGHT, &self.brushes.dim);
             }
             CardMessage::QrCode(payload) => {
-                draw_mark(&target, Mark::Check, PADDING, line_top, &accent);
+                draw_mark(&target, Mark::Check, PADDING, line_top, &self.brushes.accent);
                 let headline = if is_web_link(payload) { "QR code copied, click to open" } else { "QR code copied" };
-                self.text(&target, headline, PADDING + 16.0, line_top, &text);
-                self.text(&target, payload, PADDING + 16.0, line_top + LINE_HEIGHT, &dim);
+                self.text(&target, headline, PADDING + 16.0, line_top, &self.brushes.text);
+                self.text(&target, payload, PADDING + 16.0, line_top + LINE_HEIGHT, &self.brushes.dim);
             }
             CardMessage::Color(rgb) => {
                 let swatch = D2D1_ROUNDED_RECT {
@@ -693,35 +738,35 @@ impl CardState {
                     radiusX: 3.0,
                     radiusY: 3.0,
                 };
-                if let Ok(fill) = brush(style::rgb(rgb[0], rgb[1], rgb[2], 1.0)) {
-                    unsafe {
-                        target.FillRoundedRectangle(&swatch, &fill);
-                        target.DrawRoundedRectangle(&swatch, &rule, 1.0, None);
-                    }
+                let swatch_color = style::rgb(rgb[0], rgb[1], rgb[2], 1.0);
+                unsafe {
+                    self.brushes.swatch.SetColor(&swatch_color);
+                    target.FillRoundedRectangle(&swatch, &self.brushes.swatch);
+                    target.DrawRoundedRectangle(&swatch, &self.brushes.rule, 1.0, None);
                 }
                 let title = format!("{} copied", crate::output::color_hex(*rgb));
-                self.text(&target, &title, PADDING + 18.0, line_top, &text);
-                self.text(&target, &crate::output::color_details(*rgb), PADDING + 18.0, line_top + LINE_HEIGHT, &dim);
+                self.text(&target, &title, PADDING + 18.0, line_top, &self.brushes.text);
+                self.text(&target, &crate::output::color_details(*rgb), PADDING + 18.0, line_top + LINE_HEIGHT, &self.brushes.dim);
             }
             CardMessage::Notice { title, detail } => {
                 let spark = D2D_RECT_F { left: PADDING - 6.0, top: line_top - 4.0, right: PADDING + 14.0, bottom: line_top + LINE_HEIGHT + 2.0 };
-                self.graphics().draw_spark(&target, spark, &accent);
-                self.text(&target, title, PADDING + 16.0, line_top, &text);
-                self.text(&target, detail, PADDING + 16.0, line_top + LINE_HEIGHT, &dim);
+                self.graphics().draw_spark(&target, spark, &self.brushes.accent);
+                self.text(&target, title, PADDING + 16.0, line_top, &self.brushes.text);
+                self.text(&target, detail, PADDING + 16.0, line_top + LINE_HEIGHT, &self.brushes.dim);
             }
             CardMessage::Countdown(seconds) => {
                 let spark = D2D_RECT_F { left: PADDING - 6.0, top: line_top - 4.0, right: PADDING + 14.0, bottom: line_top + LINE_HEIGHT + 2.0 };
-                self.graphics().draw_spark(&target, spark, &accent);
-                self.text(&target, &format!("snipping in {seconds}"), PADDING + 16.0, line_top, &text);
+                self.graphics().draw_spark(&target, spark, &self.brushes.accent);
+                self.text(&target, &format!("snipping in {seconds}"), PADDING + 16.0, line_top, &self.brushes.text);
             }
         }
         if !matches!(self.message, CardMessage::Countdown(_)) {
             let center = (width - PADDING - RING_RADIUS, PADDING + RING_RADIUS);
             if self.pointer_inside {
                 let close_hovered = self.hovered_action == Some(Action::Close);
-                let cross_brush = if close_hovered { &text } else { &dim };
-                let backing_brush = if close_hovered { Some(&hover) } else { None };
-                draw_close_button(&target, center, backing_brush, cross_brush);
+                let cross_brush = if close_hovered { &self.brushes.text } else { &self.brushes.dim };
+                let backing_brush = if close_hovered { Some(&self.brushes.hover) } else { None };
+                draw_close_button(&target, center, &self.brushes.ink, backing_brush, cross_brush);
                 let reach = RING_RADIUS + 6.0;
                 buttons.push((
                     Action::Close,
@@ -729,8 +774,8 @@ impl CardState {
                 ));
             } else {
                 let held_open = self.hide_started.is_none();
-                let arc_brush = if held_open { &dim } else { &accent };
-                draw_countdown_ring(self.graphics(), &target, center, self.time_left(), &rule, arc_brush);
+                let arc_brush = if held_open { &self.brushes.dim } else { &self.brushes.accent };
+                draw_countdown_ring(self.graphics(), &target, center, self.time_left(), &self.brushes.ink, &self.brushes.rule, arc_brush);
             }
         }
         // Anywhere else on the card opens the file.
@@ -739,9 +784,7 @@ impl CardState {
             D2D_RECT_F { left: 0.0, top: 0.0, right: width, bottom: height },
         ));
         self.buttons = buttons;
-        unsafe {
-            let _ = target.EndDraw(None, None);
-        }
+        unsafe { target.EndDraw(None, None) }
     }
 
     fn text(&self, target: &ID2D1RenderTarget, text: &str, left: f32, top: f32, brush: &ID2D1SolidColorBrush) {
@@ -791,13 +834,18 @@ pub fn render_offscreen(graphics: &Graphics, image: Option<&Image>, message: Car
         minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
     };
     let target: ID2D1RenderTarget = unsafe { graphics.d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)? };
+    let brushes = CardBrushes::new(&target)?;
     let thumbnail = match image {
         Some(image) => Some(create_thumbnail(&target, image)?),
         None => None,
     };
     let mut state = CardState {
         graphics,
+        hwnd: None,
+        pixel_size: (width as i32, height as i32),
+        dpi: 96.0,
         target,
+        brushes,
         thumbnail,
         image: None,
         area: PixelRect { left: 0, top: 0, width: 0, height: 0 },
@@ -842,6 +890,7 @@ fn draw_countdown_ring(
     target: &ID2D1RenderTarget,
     center: (f32, f32),
     time_left: f32,
+    ink: &ID2D1SolidColorBrush,
     track: &ID2D1SolidColorBrush,
     arc: &ID2D1SolidColorBrush,
 ) {
@@ -854,11 +903,8 @@ fn draw_countdown_ring(
     let middle = Vector2 { X: center.0, Y: center.1 };
     let ring = D2D1_ELLIPSE { point: middle, radiusX: RING_RADIUS, radiusY: RING_RADIUS };
     let backing = D2D1_ELLIPSE { point: middle, radiusX: RING_RADIUS + 4.0, radiusY: RING_RADIUS + 4.0 };
-    let Ok(ink) = (unsafe { target.CreateSolidColorBrush(&style::INK, None) }) else {
-        return;
-    };
     unsafe {
-        target.FillEllipse(&backing, &ink);
+        target.FillEllipse(&backing, ink);
         target.DrawEllipse(&ring, track, STROKE, None);
     }
     if time_left >= 0.999 {
@@ -899,6 +945,7 @@ fn draw_countdown_ring(
 fn draw_close_button(
     target: &ID2D1RenderTarget,
     center: (f32, f32),
+    ink: &ID2D1SolidColorBrush,
     hovered_backing: Option<&ID2D1SolidColorBrush>,
     cross: &ID2D1SolidColorBrush,
 ) {
@@ -907,11 +954,8 @@ fn draw_close_button(
     const ARM: f32 = 4.0;
     let middle = Vector2 { X: center.0, Y: center.1 };
     let backing = D2D1_ELLIPSE { point: middle, radiusX: RING_RADIUS + 4.0, radiusY: RING_RADIUS + 4.0 };
-    let Ok(ink) = (unsafe { target.CreateSolidColorBrush(&style::INK, None) }) else {
-        return;
-    };
     unsafe {
-        target.FillEllipse(&backing, &ink);
+        target.FillEllipse(&backing, ink);
         if let Some(hover) = hovered_backing {
             target.FillEllipse(&backing, hover);
         }

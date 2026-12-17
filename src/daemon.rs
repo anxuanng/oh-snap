@@ -1,7 +1,7 @@
 //! The resident process: tray icon, keyboard hook for the snip shortcuts, and the
 //! window other `oh-snap` invocations send commands to.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -10,7 +10,9 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::Foundation::WAIT_TIMEOUT;
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize, WaitForSingleObject,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
     VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
@@ -21,10 +23,10 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreateIcon, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW, GetSystemMetrics, SM_CXSMICON, HHOOK, HICON, HWND_MESSAGE, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassExW,
     RegisterWindowMessageW, SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, SetWindowsHookExW,
     TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_APP, WM_COPYDATA, WM_KEYDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WH_KEYBOARD_LL, WM_APP, WM_COPYDATA, WM_KEYDOWN, WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_SYSKEYDOWN, WNDCLASSEXW,
     KillTimer, SetTimer, WM_TIMER,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -76,9 +78,16 @@ static DAEMON_WINDOW: AtomicIsize = AtomicIsize::new(0);
 static SWALLOWING_S: AtomicBool = AtomicBool::new(false);
 static SWALLOWING_R: AtomicBool = AtomicBool::new(false);
 static SWALLOWING_PRINT_SCREEN: AtomicBool = AtomicBool::new(false);
+static SWALLOWING_S_AT: AtomicU32 = AtomicU32::new(0);
+static SWALLOWING_R_AT: AtomicU32 = AtomicU32::new(0);
+static SWALLOWING_PRINT_SCREEN_AT: AtomicU32 = AtomicU32::new(0);
 static USE_PRINT_SCREEN: AtomicBool = AtomicBool::new(true);
 static USE_WIN_SHIFT_S: AtomicBool = AtomicBool::new(true);
 static USE_WIN_SHIFT_R: AtomicBool = AtomicBool::new(true);
+
+/// If a key-up was lost (UAC, elevated focus, lock screen), a new key-down past this gap
+/// is treated as a fresh press instead of being swallowed as a key repeat.
+const STALE_SWALLOW_MILLISECONDS: u32 = 1500;
 
 struct Daemon {
     capturer: Option<Capturer>,
@@ -210,7 +219,7 @@ pub fn run(start: Start) -> Result<()> {
     }
     add_tray_icon(hwnd, daemon.icon);
     crate::overlay::warm_up(&daemon.graphics);
-    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(instance), 0)? };
+    let _keyboard_hook = KeyboardHook::start(instance)?;
     let settings = daemon.settings.clone();
     daemon.apply_settings(settings);
     if let Some(crash) = crate::crash::take_pending() {
@@ -239,11 +248,66 @@ pub fn run(start: Start) -> Result<()> {
         }
     }
 
-    unsafe {
-        let _ = UnhookWindowsHookEx(hook);
-    }
+    drop(_keyboard_hook);
     remove_tray_icon(hwnd);
     Ok(())
+}
+
+/// Runs `WH_KEYBOARD_LL` on its own message loop so slow captures, DXGI rebuilds or disk
+/// work on the tray thread can never stall the hook past Windows' low-level hook timeout.
+struct KeyboardHook {
+    thread_id: u32,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl KeyboardHook {
+    fn start(instance: HINSTANCE) -> Result<Self> {
+        let instance_raw = instance.0 as isize;
+        let (sender, receiver) = std::sync::mpsc::channel::<Result<u32>>();
+        let handle = std::thread::spawn(move || {
+            let instance = HINSTANCE(instance_raw as *mut _);
+            let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(instance), 0) };
+            let hook = match hook {
+                Ok(hook) => hook,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    return;
+                }
+            };
+            let mut message = MSG::default();
+            // Force the thread's message queue to exist before returning the thread id.
+            unsafe {
+                let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+            }
+            let thread_id = unsafe { GetCurrentThreadId() };
+            let _ = sender.send(Ok(thread_id));
+            while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+                unsafe {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        });
+        let thread_id = receiver.recv().unwrap_or_else(|_| Err(windows::core::Error::empty()))?;
+        Ok(Self {
+            thread_id,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for KeyboardHook {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 unsafe extern "system" fn daemon_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -435,6 +499,7 @@ impl Daemon {
             capturer.release_cpu_memory();
         }
         self.busy = false;
+        clear_swallow_states();
         if let Some((version, exe)) = self.pending_update.take() {
             self.apply_update(version, exe);
         }
@@ -933,70 +998,118 @@ fn key_is_down(key: VIRTUAL_KEY) -> bool {
     state < 0
 }
 
-/// Takes Win+Shift+S and PrintScreen before Explorer hands them to Snipping Tool.
-/// The hook must return fast, so it only posts a message to the daemon window.
+fn clear_swallow_states() {
+    SWALLOWING_S.store(false, Ordering::SeqCst);
+    SWALLOWING_R.store(false, Ordering::SeqCst);
+    SWALLOWING_PRINT_SCREEN.store(false, Ordering::SeqCst);
+}
+
+#[derive(Clone, Copy, Default)]
+struct Modifiers {
+    windows_key: bool,
+    shift: bool,
+    control: bool,
+    alt: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookAction {
+    Pass,
+    Swallow,
+    Trigger(usize),
+}
+
+/// Takes Win+Shift+S, Win+Shift+R and PrintScreen before Explorer hands them to Snipping Tool.
+/// Runs on a dedicated thread and never blocks; triggers are posted to the daemon window.
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let injected = event.flags.0 & LLKHF_INJECTED.0 != 0;
-        if !injected && should_swallow(event.vkCode, wparam.0 as u32) {
-            return LRESULT(1);
+        let message = wparam.0 as u32;
+        let is_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        let modifiers = Modifiers {
+            windows_key: key_is_down(VK_LWIN) || key_is_down(VK_RWIN),
+            shift: key_is_down(VK_SHIFT),
+            control: key_is_down(VK_CONTROL),
+            alt: key_is_down(VK_MENU),
+        };
+        let action = decide_hook_action(
+            event.vkCode,
+            is_down,
+            modifiers,
+            event.time,
+            USE_WIN_SHIFT_S.load(Ordering::SeqCst),
+            USE_WIN_SHIFT_R.load(Ordering::SeqCst),
+            USE_PRINT_SCREEN.load(Ordering::SeqCst),
+        );
+        match action {
+            HookAction::Trigger(mode) => {
+                trigger_from_hook(mode);
+                return LRESULT(1);
+            }
+            HookAction::Swallow => return LRESULT(1),
+            HookAction::Pass => {}
         }
     }
     unsafe { CallNextHookEx(Some(HHOOK::default()), code, wparam, lparam) }
 }
 
-fn should_swallow(virtual_key: u32, key_message: u32) -> bool {
-    let is_down = key_message == WM_KEYDOWN || key_message == WM_SYSKEYDOWN;
-    let windows_key = key_is_down(VK_LWIN) || key_is_down(VK_RWIN);
-    let shift = key_is_down(VK_SHIFT);
-    let control = key_is_down(VK_CONTROL);
-    let alt = key_is_down(VK_MENU);
+fn claim_down(flag: &AtomicBool, last_time: &AtomicU32, now_ms: u32) -> bool {
+    let was_down = flag.swap(true, Ordering::SeqCst);
+    let previous = last_time.swap(now_ms, Ordering::SeqCst);
+    !was_down || now_ms.wrapping_sub(previous) > STALE_SWALLOW_MILLISECONDS
+}
 
+fn decide_hook_action(
+    virtual_key: u32,
+    is_down: bool,
+    modifiers: Modifiers,
+    now_ms: u32,
+    use_win_shift_s: bool,
+    use_win_shift_r: bool,
+    use_print_screen: bool,
+) -> HookAction {
     if virtual_key == u32::from(b'S') {
-        let enabled = USE_WIN_SHIFT_S.load(Ordering::SeqCst);
-        if enabled && is_down && windows_key && shift && !control && !alt {
+        if use_win_shift_s && is_down && modifiers.windows_key && modifiers.shift && !modifiers.control && !modifiers.alt {
             // Key repeat sends more key-downs; only the first one snips.
-            if !SWALLOWING_S.swap(true, Ordering::SeqCst) {
-                trigger_from_hook(DEFAULT_MODE);
+            if claim_down(&SWALLOWING_S, &SWALLOWING_S_AT, now_ms) {
+                return HookAction::Trigger(DEFAULT_MODE);
             }
-            return true;
+            return HookAction::Swallow;
         }
         if !is_down && SWALLOWING_S.swap(false, Ordering::SeqCst) {
-            return true;
+            return HookAction::Swallow;
         }
-        return SWALLOWING_S.load(Ordering::SeqCst);
+        return if SWALLOWING_S.load(Ordering::SeqCst) { HookAction::Swallow } else { HookAction::Pass };
     }
 
     if virtual_key == u32::from(b'R') {
-        let enabled = USE_WIN_SHIFT_R.load(Ordering::SeqCst);
-        if enabled && is_down && windows_key && shift && !control && !alt {
-            if !SWALLOWING_R.swap(true, Ordering::SeqCst) {
-                trigger_from_hook(RECORD);
+        if use_win_shift_r && is_down && modifiers.windows_key && modifiers.shift && !modifiers.control && !modifiers.alt {
+            if claim_down(&SWALLOWING_R, &SWALLOWING_R_AT, now_ms) {
+                return HookAction::Trigger(RECORD);
             }
-            return true;
+            return HookAction::Swallow;
         }
         if !is_down && SWALLOWING_R.swap(false, Ordering::SeqCst) {
-            return true;
+            return HookAction::Swallow;
         }
-        return SWALLOWING_R.load(Ordering::SeqCst);
+        return if SWALLOWING_R.load(Ordering::SeqCst) { HookAction::Swallow } else { HookAction::Pass };
     }
 
     if virtual_key == u32::from(VK_SNAPSHOT.0) {
         // Win+PrtSc and Alt+PrtSc stay with Windows.
-        let enabled = USE_PRINT_SCREEN.load(Ordering::SeqCst);
-        if enabled && is_down && !windows_key && !alt {
-            if !SWALLOWING_PRINT_SCREEN.swap(true, Ordering::SeqCst) {
+        if use_print_screen && is_down && !modifiers.windows_key && !modifiers.alt {
+            if claim_down(&SWALLOWING_PRINT_SCREEN, &SWALLOWING_PRINT_SCREEN_AT, now_ms) {
                 // Shift+PrtSc snips the last area again; Windows gives it no job of its own.
-                trigger_from_hook(if shift { LAST_REGION } else { DEFAULT_MODE });
+                let mode = if modifiers.shift { LAST_REGION } else { DEFAULT_MODE };
+                return HookAction::Trigger(mode);
             }
-            return true;
+            return HookAction::Swallow;
         }
         if !is_down && SWALLOWING_PRINT_SCREEN.swap(false, Ordering::SeqCst) {
-            return true;
+            return HookAction::Swallow;
         }
     }
-    false
+    HookAction::Pass
 }
 
 /// Asks the running tray process to make a GIF from a recording; its card does this.
@@ -1220,5 +1333,50 @@ fn schedule_trim(hwnd: HWND) {
 pub fn trim_memory() {
     unsafe {
         let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn print_screen_recovers_after_a_missed_key_up() {
+        clear_swallow_states();
+        let none = Modifiers::default();
+        assert_eq!(
+            decide_hook_action(u32::from(VK_SNAPSHOT.0), true, none, 1000, true, true, true),
+            HookAction::Trigger(DEFAULT_MODE)
+        );
+        // Immediate repeat while held is swallowed without triggering again.
+        assert_eq!(
+            decide_hook_action(u32::from(VK_SNAPSHOT.0), true, none, 1100, true, true, true),
+            HookAction::Swallow
+        );
+        // Missed key-up: a fresh press later recovers instead of staying stuck.
+        assert_eq!(
+            decide_hook_action(u32::from(VK_SNAPSHOT.0), true, none, 3000, true, true, true),
+            HookAction::Trigger(DEFAULT_MODE)
+        );
+        assert_eq!(
+            decide_hook_action(u32::from(VK_SNAPSHOT.0), false, none, 3050, true, true, true),
+            HookAction::Swallow
+        );
+        clear_swallow_states();
+    }
+
+    #[test]
+    fn win_or_alt_print_screen_stays_with_windows_and_shift_repeats_last() {
+        clear_swallow_states();
+        let win = Modifiers { windows_key: true, ..Default::default() };
+        let alt = Modifiers { alt: true, ..Default::default() };
+        let shift = Modifiers { shift: true, ..Default::default() };
+        assert_eq!(decide_hook_action(u32::from(VK_SNAPSHOT.0), true, win, 1000, true, true, true), HookAction::Pass);
+        assert_eq!(decide_hook_action(u32::from(VK_SNAPSHOT.0), true, alt, 1000, true, true, true), HookAction::Pass);
+        assert_eq!(
+            decide_hook_action(u32::from(VK_SNAPSHOT.0), true, shift, 1000, true, true, true),
+            HookAction::Trigger(LAST_REGION)
+        );
+        clear_swallow_states();
     }
 }

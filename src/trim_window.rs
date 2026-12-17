@@ -102,9 +102,36 @@ enum Button {
     Cancel,
 }
 
+struct TrimBrushes {
+    text: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    dim: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    accent: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    soft: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    rule: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    hover: windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+}
+
+impl TrimBrushes {
+    fn new(target: &ID2D1RenderTarget) -> Result<Self> {
+        let brush = |color| unsafe { target.CreateSolidColorBrush(&color, None) };
+        Ok(Self {
+            text: brush(style::TEXT)?,
+            dim: brush(style::TEXT_DIM)?,
+            accent: brush(style::ACCENT)?,
+            soft: brush(style::ACCENT_SOFT)?,
+            rule: brush(style::RULE)?,
+            hover: brush(style::HOVER)?,
+        })
+    }
+}
+
 struct TrimWindow {
     graphics: *const Graphics,
+    hwnd: Option<HWND>,
+    pixel_size: (i32, i32),
+    dpi: f32,
     target: ID2D1RenderTarget,
+    brushes: TrimBrushes,
     preview: FramePreview,
     frame: Option<ID2D1Bitmap>,
     frame_size: (u32, u32),
@@ -200,11 +227,17 @@ pub fn ask(graphics: &Graphics, recording: &Path) -> std::result::Result<Option<
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
     }
-    let target = create_target(graphics, hwnd, pixel_width, pixel_height, scale * 96.0)?;
+    let target_dpi = scale * 96.0;
+    let target = create_target(graphics, hwnd, pixel_width, pixel_height, target_dpi)?;
+    let brushes = TrimBrushes::new(&target)?;
     let frame = create_frame_bitmap(&target, &first).ok();
     let mut window = TrimWindow {
         graphics,
+        hwnd: Some(hwnd),
+        pixel_size: (pixel_width, pixel_height),
+        dpi: target_dpi,
         target,
+        brushes,
         frame_size: preview.size(),
         preview,
         frame,
@@ -425,19 +458,27 @@ impl TrimWindow {
         }
     }
 
-    fn paint(&mut self) {
-        let target = self.target.clone();
-        let brush = |color| unsafe { target.CreateSolidColorBrush(&color, None) };
-        let (Ok(text), Ok(dim), Ok(accent), Ok(soft), Ok(rule), Ok(hover)) = (
-            brush(style::TEXT),
-            brush(style::TEXT_DIM),
-            brush(style::ACCENT),
-            brush(style::ACCENT_SOFT),
-            brush(style::RULE),
-            brush(style::HOVER),
-        ) else {
-            return;
+    fn recreate_target(&mut self) -> Result<()> {
+        let Some(hwnd) = self.hwnd else {
+            return Err(windows::core::Error::empty());
         };
+        let target = create_target(self.graphics(), hwnd, self.pixel_size.0, self.pixel_size.1, self.dpi)?;
+        let brushes = TrimBrushes::new(&target)?;
+        self.target = target;
+        self.brushes = brushes;
+        self.frame = None;
+        self.show_handle_frame(true);
+        Ok(())
+    }
+
+    fn paint(&mut self) {
+        if crate::overlay::needs_recreate(self.paint_once(), "trim") && self.recreate_target().is_ok() {
+            let _ = crate::overlay::needs_recreate(self.paint_once(), "trim");
+        }
+    }
+
+    fn paint_once(&mut self) -> Result<()> {
+        let target = self.target.clone();
         let graphics = self.graphics();
         let rounded = |rect, radius| D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
         unsafe {
@@ -445,14 +486,14 @@ impl TrimWindow {
             target.Clear(Some(&style::INK));
             target.DrawRoundedRectangle(
                 &rounded(D2D_RECT_F { left: 0.5, top: 0.5, right: WIDTH - 0.5, bottom: HEIGHT - 0.5 }, 8.0),
-                &rule,
+                &self.brushes.rule,
                 1.0,
                 None,
             );
         }
         let spark = D2D_RECT_F { left: PADDING - 6.0, top: 8.0, right: PADDING + 14.0, bottom: 32.0 };
-        graphics.draw_spark(&target, spark, &accent);
-        crate::overlay::draw_label(graphics, &target, "trim", PADDING + 18.0, 11.0, &text);
+        graphics.draw_spark(&target, spark, &self.brushes.accent);
+        crate::overlay::draw_label(graphics, &target, "trim", PADDING + 18.0, 11.0, &self.brushes.text);
 
         if let Some(frame) = &self.frame {
             let box_width = WIDTH - PADDING * 2.0;
@@ -471,24 +512,24 @@ impl TrimWindow {
         let end_x = x_of(self.range.end, length);
         let kept = D2D_RECT_F { left: start_x, top: track.top, right: end_x, bottom: track.bottom };
         unsafe {
-            target.FillRoundedRectangle(&rounded(track, 4.0), &hover);
-            target.FillRectangle(&kept, &soft);
+            target.FillRoundedRectangle(&rounded(track, 4.0), &self.brushes.hover);
+            target.FillRectangle(&kept, &self.brushes.soft);
         }
         for (handle, x) in [(Handle::Start, start_x), (Handle::End, end_x)] {
             let rect = D2D_RECT_F { left: x - HANDLE_WIDTH / 2.0, top: track.top - 3.0, right: x + HANDLE_WIDTH / 2.0, bottom: track.bottom + 3.0 };
-            let color = if handle == self.active { &accent } else { &text };
+            let color = if handle == self.active { &self.brushes.accent } else { &self.brushes.text };
             unsafe { target.FillRoundedRectangle(&rounded(rect, 3.0), color) };
         }
 
         let times_top = track.bottom + 8.0;
         let start_text = crate::recorder::clock_text_precise(self.range.start.as_millis() as u64);
         let end_text = crate::recorder::clock_text_precise(self.range.end.as_millis() as u64);
-        crate::overlay::draw_label(graphics, &target, &start_text, track.left - HANDLE_WIDTH, times_top, &dim);
+        crate::overlay::draw_label(graphics, &target, &start_text, track.left - HANDLE_WIDTH, times_top, &self.brushes.dim);
         let (end_width, _) = graphics.measure(&end_text);
-        crate::overlay::draw_label(graphics, &target, &end_text, track.right + HANDLE_WIDTH - end_width, times_top, &dim);
+        crate::overlay::draw_label(graphics, &target, &end_text, track.right + HANDLE_WIDTH - end_width, times_top, &self.brushes.dim);
         let kept_text = format!("keeps {}", crate::recorder::clock_text_precise(self.range.kept().as_millis() as u64));
         let (kept_width, _) = graphics.measure(&kept_text);
-        crate::overlay::draw_label(graphics, &target, &kept_text, (WIDTH - kept_width) / 2.0, times_top, &text);
+        crate::overlay::draw_label(graphics, &target, &kept_text, (WIDTH - kept_width) / 2.0, times_top, &self.brushes.text);
 
         let buttons_top = HEIGHT - PADDING - BUTTON_HEIGHT;
         let mut right = WIDTH - PADDING;
@@ -503,23 +544,22 @@ impl TrimWindow {
             let rect = D2D_RECT_F { left: right - width, top: buttons_top, right, bottom: buttons_top + BUTTON_HEIGHT };
             let is_hovered = self.pointer.0 >= rect.left && self.pointer.0 < rect.right && self.pointer.1 >= rect.top && self.pointer.1 < rect.bottom;
             if button == Button::Keep {
-                unsafe { target.FillRoundedRectangle(&rounded(rect, style::BUTTON_RADIUS), &soft) };
+                unsafe { target.FillRoundedRectangle(&rounded(rect, style::BUTTON_RADIUS), &self.brushes.soft) };
             } else if is_hovered {
-                unsafe { target.FillRoundedRectangle(&rounded(rect, style::BUTTON_RADIUS), &hover) };
+                unsafe { target.FillRoundedRectangle(&rounded(rect, style::BUTTON_RADIUS), &self.brushes.hover) };
             }
             let primary = button == Button::Keep;
             let icon_area = D2D_RECT_F { left: rect.left + 7.0, top: rect.top, right: rect.left + 27.0, bottom: rect.bottom };
-            graphics.draw_icon(&target, icon, icon_area, if primary { &accent } else { &text });
+            graphics.draw_icon(&target, icon, icon_area, if primary { &self.brushes.accent } else { &self.brushes.text });
             let label_top = rect.top + 7.0;
-            crate::overlay::draw_label(graphics, &target, key, rect.left + 32.0, label_top, if primary { &accent } else { &dim });
-            crate::overlay::draw_label(graphics, &target, name, rect.left + 32.0 + key_width, label_top, if primary { &accent } else { &text });
+            crate::overlay::draw_label(graphics, &target, key, rect.left + 32.0, label_top, if primary { &self.brushes.accent } else { &self.brushes.dim });
+            crate::overlay::draw_label(graphics, &target, name, rect.left + 32.0 + key_width, label_top, if primary { &self.brushes.accent } else { &self.brushes.text });
             buttons.push((button, rect));
             right = rect.left - 4.0;
         }
-        unsafe {
-            let _ = target.EndDraw(None, None);
-        }
+        let end = unsafe { target.EndDraw(None, None) };
         self.buttons = buttons;
+        end
     }
 }
 
@@ -551,10 +591,15 @@ pub fn render_offscreen(graphics: &Graphics, recording: &Path) -> std::result::R
         minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
     };
     let target: ID2D1RenderTarget = unsafe { graphics.d2d.CreateWicBitmapRenderTarget(&bitmap, &properties)? }.cast()?;
+    let brushes = TrimBrushes::new(&target)?;
     let frame = create_frame_bitmap(&target, &image).ok();
     let mut window = TrimWindow {
         graphics,
+        hwnd: None,
+        pixel_size: (width as i32, height as i32),
+        dpi: 96.0,
         target,
+        brushes,
         frame_size: preview.size(),
         preview,
         frame,

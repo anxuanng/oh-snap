@@ -35,7 +35,6 @@ pub struct Settings {
     pub default_mode: Mode,
     pub delay_seconds: u32,
     pub confirm_before_save: bool,
-    pub snap_to_windows: bool,
     pub show_loupe: bool,
     pub show_crosshair: bool,
     // Effects
@@ -75,7 +74,6 @@ impl Default for Settings {
             default_mode: Mode::Region,
             delay_seconds: 0,
             confirm_before_save: false,
-            snap_to_windows: true,
             show_loupe: true,
             show_crosshair: true,
             particles: ParticleMode::StartAndEnd,
@@ -190,7 +188,6 @@ fn apply(settings: &mut Settings, key: &str, value: &str) {
             };
             match key {
                 "confirm_before_save" => settings.confirm_before_save = enabled,
-                "snap_to_windows" => settings.snap_to_windows = enabled,
                 "show_loupe" => settings.show_loupe = enabled,
                 "show_crosshair" => settings.show_crosshair = enabled,
                 "shutter_sound" => settings.shutter_sound = enabled,
@@ -244,7 +241,6 @@ pub fn save(settings: &Settings) {
         format!("default_mode = \"{}\"", mode_name(settings.default_mode)),
         format!("delay_seconds = {}", settings.delay_seconds),
         format!("confirm_before_save = {}", settings.confirm_before_save),
-        format!("snap_to_windows = {}", settings.snap_to_windows),
         format!("show_loupe = {}", settings.show_loupe),
         format!("show_crosshair = {}", settings.show_crosshair),
         "# Effects".to_string(),
@@ -304,7 +300,6 @@ mod tests {
             default_mode: Mode::Window,
             delay_seconds: 5,
             confirm_before_save: false,
-            snap_to_windows: false,
             show_loupe: false,
             show_crosshair: false,
             particles: ParticleMode::StartAndEnd,
