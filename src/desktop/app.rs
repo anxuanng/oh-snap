@@ -617,6 +617,9 @@ impl App {
             Ok(_) => return self.show_failure(event_loop, "snip failed", "no screen to capture"),
             Err(error) => return self.show_failure(event_loop, "snip failed", &error),
         };
+        if mode == Mode::Screen && tool == Tool::Snip && screens.len() == 1 {
+            return self.snip_the_only_screen(event_loop, screens);
+        }
         let options = OverlayOptions {
             extra_tools: true,
             snap_to_windows: self.settings.snap_to_windows,
@@ -635,7 +638,15 @@ impl App {
         self.redraw_all_overlays();
     }
 
+    /// One screen leaves nothing to choose, so the snip is taken without the overlay.
+    fn snip_the_only_screen(&mut self, event_loop: &ActiveEventLoop, screens: Vec<Screen>) {
+        let image = &screens[0].image;
+        let pick = Pick { screen: 0, area: (0, 0, image.width, image.height), outline: None, tool: Tool::Snip };
+        self.finish_pick(event_loop, pick, &screens);
+    }
+
     fn after_overlay_input(&mut self, event_loop: &ActiveEventLoop) {
+
         let finished = self.session.as_ref().is_some_and(|state| state.outcome().is_some());
         if !finished {
             self.redraw_all_overlays();

@@ -176,6 +176,18 @@ struct Drag {
     start: (i32, i32),
 }
 
+/// What a press on the toolbar landed on. It acts on release, and only if the pointer stayed
+/// put: a press that then moves is a selection that happens to start under the bar.
+#[derive(Clone, Copy)]
+enum BarPress {
+    Close,
+    Item(ToolbarItem),
+    Margin,
+}
+
+/// A press that moves less than this far, in pixels, is a click.
+const CLICK_SLACK: i32 = 3;
+
 pub struct OverlayState {
     screens: Vec<Screen>,
     frames: Vec<Pixmap>,
@@ -190,6 +202,7 @@ pub struct OverlayState {
     drag: Option<Drag>,
     outline: Vec<(i32, i32)>,
     armed: bool,
+    bar_press: Option<BarPress>,
     outcome: Option<Outcome>,
 }
 
@@ -201,7 +214,7 @@ impl OverlayState {
             .collect();
         let shaded = frames.iter().map(|_| std::cell::OnceCell::new()).collect();
         let first = screens.first().map_or((0, 0), |screen| (screen.x + screen.image.width as i32 / 2, screen.y + screen.image.height as i32 / 2));
-        OverlayState { screens, frames, shaded, windows, options, mode, tool, cursor: first, drag: None, outline: Vec::new(), armed: false, outcome: None }
+        OverlayState { screens, frames, shaded, windows, options, mode, tool, cursor: first, drag: None, outline: Vec::new(), armed: false, bar_press: None, outcome: None }
     }
 
     pub fn screens(&self) -> &[Screen] {
@@ -336,25 +349,52 @@ impl OverlayState {
         }
         let (toolbar, index) = self.toolbar(fonts);
         let (x, y) = self.to_local(index, self.cursor);
-        if toolbar.over_close(x, y) {
-            self.outcome = Some(Outcome::Cancelled);
+        self.bar_press = if toolbar.over_close(x, y) {
+            Some(BarPress::Close)
         } else if let Some(item) = toolbar.item_at(x, y) {
-            self.choose(item);
+            Some(BarPress::Item(item))
         } else if toolbar.contains(x, y) {
-            // The bar's own margin does not start a selection.
-        } else if self.tool == Tool::Color {
-            self.pick_color();
-        } else if matches!(self.mode, Mode::Region | Mode::Freeform) {
+            Some(BarPress::Margin)
+        } else {
+            None
+        };
+        let can_drag = self.tool != Tool::Color && matches!(self.mode, Mode::Region | Mode::Freeform);
+        if can_drag {
+            // Also under the bar: the release tells a click on it from a selection.
             self.drag = Some(Drag { screen: self.screen_at(self.cursor), start: self.cursor });
             self.outline = vec![self.cursor];
+        } else if self.bar_press.is_some() {
+            // The bar acts on release.
+        } else if self.tool == Tool::Color {
+            self.pick_color();
         } else {
             self.armed = true;
+        }
+    }
+
+    /// True once a drag has left the spot where it began.
+    fn is_selecting(&self) -> bool {
+        self.drag.as_ref().is_some_and(|drag| (self.cursor.0 - drag.start.0).abs() >= CLICK_SLACK || (self.cursor.1 - drag.start.1).abs() >= CLICK_SLACK)
+    }
+
+    fn click_on_bar(&mut self, press: BarPress) {
+        self.drag = None;
+        self.outline.clear();
+        match press {
+            BarPress::Close => self.outcome = Some(Outcome::Cancelled),
+            BarPress::Item(item) => self.choose(item),
+            BarPress::Margin => {}
         }
     }
 
     pub fn mouse_released(&mut self) {
         if self.outcome.is_some() {
             return;
+        }
+        if let Some(press) = self.bar_press.take() {
+            if !self.is_selecting() {
+                return self.click_on_bar(press);
+            }
         }
         match self.mode {
             Mode::Region => {
@@ -448,7 +488,8 @@ impl OverlayState {
             canvas::line(pixmap, (0.0, cursor_y + 0.5), (width, cursor_y + 0.5), theme::crosshair(), 1.0);
             canvas::line(pixmap, (cursor_x + 0.5, 0.0), (cursor_x + 0.5, height), theme::crosshair(), 1.0);
         }
-        if cursor_here {
+        // The bar steps aside for a selection, which may run under it.
+        if cursor_here && !self.is_selecting() {
             let toolbar = Toolbar::layout(fonts, self.options.extra_tools, width, scale).moved_down(self.screens[index].top_inset as f32);
             self.draw_toolbar(pixmap, fonts, &toolbar, (cursor_x, cursor_y));
             if self.tool == Tool::Color {
@@ -716,8 +757,35 @@ mod tests {
         let screen_button = toolbar.buttons.iter().find(|button| button.item == ToolbarItem::Mode(Mode::Screen)).unwrap();
         state.mouse_moved((screen_button.rect.x + 5.0) as i32, (screen_button.rect.y + 5.0) as i32);
         state.mouse_pressed(&fonts);
+        state.mouse_released();
         assert_eq!(state.mode, Mode::Screen);
         assert_eq!(state.outcome(), None);
+    }
+
+    #[test]
+    fn a_drag_that_starts_on_the_toolbar_is_a_selection() {
+        let fonts = Fonts::load();
+        let mut state = state(Mode::Region, Tool::Snip);
+        let toolbar = Toolbar::layout(&fonts, true, 800.0, 1.0);
+        let screen_button = toolbar.buttons.iter().find(|button| button.item == ToolbarItem::Mode(Mode::Screen)).unwrap();
+        let start = ((screen_button.rect.x + 5.0) as i32, (screen_button.rect.y + 5.0) as i32);
+        drag(&mut state, &fonts, start, (start.0 + 120, start.1 + 200));
+        assert_eq!(state.mode, Mode::Region);
+        let expected = Pick { screen: 0, area: (start.0, start.1, 120, 200), outline: None, tool: Tool::Snip };
+        assert_eq!(state.outcome(), Some(&Outcome::Picked(expected)));
+    }
+
+    #[test]
+    fn a_click_on_close_cancels_and_a_drag_from_it_does_not() {
+        let fonts = Fonts::load();
+        let toolbar = Toolbar::layout(&fonts, true, 800.0, 1.0);
+        let close = ((toolbar.close.x + 5.0) as i32, (toolbar.close.y + 5.0) as i32);
+        let mut clicked = state(Mode::Region, Tool::Snip);
+        drag(&mut clicked, &fonts, close, (close.0 + 1, close.1));
+        assert_eq!(clicked.outcome(), Some(&Outcome::Cancelled));
+        let mut dragged = state(Mode::Region, Tool::Snip);
+        drag(&mut dragged, &fonts, close, (close.0 - 100, close.1 + 100));
+        assert!(matches!(dragged.outcome(), Some(Outcome::Picked(_))));
     }
 
     #[test]
